@@ -1,18 +1,49 @@
-name: Test compilation iOS
+xcrun --sdk macosx swiftc Shared/Transliteration.swift Tests/main.swift -o "$RUNNER_TEMP/test-translit"
+          "$RUNNER_TEMP/test-translit"
 
-on:
-  workflow_dispatch:
+      - name: Générer le projet Xcode
+        run: |
+          cd "$RUNNER_TEMP/maxora"
+          xcodegen generate
 
-jobs:
-  test:
-    runs-on: macos-latest
+      - name: Compiler l'application et le clavier
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/maxora"
+          xcodebuild \
+            -project TranslateByMaxora.xcodeproj \
+            -scheme TranslateByMaxora \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/maxora-build" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            build
 
-    steps:
-      - name: Verification macOS
-        run: sw_vers
+      - name: Vérifier et empaqueter le fichier IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP="$RUNNER_TEMP/maxora-build/Build/Products/Release-iphoneos/TranslateByMaxora.app"
+          test -d "$APP"
+          test -f "$APP/TranslateByMaxora"
+          test -d "$APP/PlugIns/MaxoraKeyboard.appex"
+          test -f "$APP/PlugIns/MaxoraKeyboard.appex/MaxoraKeyboard"
+          /usr/libexec/PlistBuddy -c 'Print :NSExtension:NSExtensionPointIdentifier' "$APP/PlugIns/MaxoraKeyboard.appex/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :NSExtension:NSExtensionAttributes:RequestsOpenAccess' "$APP/PlugIns/MaxoraKeyboard.appex/Info.plist"
+          mkdir -p "$RUNNER_TEMP/ipa/Payload" "$RUNNER_TEMP/maxora-output"
+          ditto "$APP" "$RUNNER_TEMP/ipa/Payload/TranslateByMaxora.app"
+          cd "$RUNNER_TEMP/ipa"
+          zip -qry "$RUNNER_TEMP/maxora-output/TranslateByMaxora.ipa" Payload
+          unzip -tq "$RUNNER_TEMP/maxora-output/TranslateByMaxora.ipa"
+          cd "$RUNNER_TEMP/maxora"
+          zip -qry "$RUNNER_TEMP/maxora-output/TranslateByMaxora-sources.zip" App Keyboard Shared Tests Generated project.yml README.md TranslateByMaxora.xcodeproj
 
-      - name: Verification Xcode
-        run: xcodebuild -version
-
-      - name: Verification SDK iOS
-        run: xcrun --sdk iphoneos --show-sdk-version
+      - name: Télécharger les fichiers du prototype
+        uses: actions/upload-artifact@v4
+        with:
+          name: TranslateByMaxora-prototype
+          path: ${{ runner.temp }}/maxora-output/
+          if-no-files-found: error
+          retention-days: 7
