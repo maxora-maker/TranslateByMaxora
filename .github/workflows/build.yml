@@ -1,4 +1,4 @@
-# TranslateByMaxora 0.1.0 - prototype iOS
+# TranslateByMaxora 0.2.0 - diagnostic clavier iOS
 # Ce workflow contient les sources : aucun autre fichier n'est requis.
 name: Compiler TranslateByMaxora
 
@@ -61,7 +61,7 @@ jobs:
                                   .foregroundStyle(.teal)
                               Text("Clavier russe en alphabet latin")
                                   .font(.title2.bold())
-                              Text("Prototype • Traduction Apple sur l’appareil")
+                              Text("Version 0.2 • Traduction Apple sur l’appareil")
                                   .foregroundStyle(.secondary)
 
                               GroupBox("Test hors ligne") {
@@ -115,7 +115,7 @@ jobs:
                                       Text("2. Ajouter un clavier → TranslateByMaxora.")
                                       Text("3. Ouvre Notes, puis sélectionne le clavier avec le globe.")
                                       Text("4. Commence en mode manuel. Si le test est réussi, active AUTO.")
-                                      Text("Aucun accès complet ni compte de traduction requis par ce prototype.")
+                                      Text("Le clavier reste sans accès complet et sans connexion réseau. Cette version teste le moteur de traduction à faible latence et affiche les détails des erreurs.")
                                           .font(.footnote)
                                           .foregroundStyle(.secondary)
                                   }
@@ -201,9 +201,10 @@ jobs:
                   status.font = .systemFont(ofSize: 11, weight: .medium)
                   status.textColor = .secondaryLabel
                   status.textAlignment = .center
+                  status.numberOfLines = 3
                   status.lineBreakMode = .byTruncatingTail
                   status.text = "Mode manuel · saisis une phrase, puis RU"
-                  status.heightAnchor.constraint(equalToConstant: 19).isActive = true
+                  status.heightAnchor.constraint(equalToConstant: 43).isActive = true
                   buildKeys()
               }
 
@@ -425,7 +426,7 @@ jobs:
                           self.busy = true
                           self.status.text = "Traduction locale…"
                           self.updateButtons()
-                          let result = try await OfflineTranslator.translate(original)
+                          let result = try await OfflineTranslator.translate(original, preferLowLatency: true)
                           try Task.checkCancellation()
                           guard self.version == token,
                                 snapshot.matches(self.textDocumentProxy),
@@ -460,7 +461,10 @@ jobs:
                       } catch {
                           guard !Task.isCancelled, self.version == token else { return }
                           self.busy = false
-                          self.status.text = "Erreur de traduction · texte conservé"
+                          let info = error as NSError
+                          let access = self.hasFullAccess ? "complet" : "limité"
+                          let detail = (info.userInfo[NSUnderlyingErrorKey] as? NSError).map { "\($0.domain) #\($0.code)" } ?? info.localizedDescription
+                          self.status.text = "Erreur \(info.domain) #\(info.code) · accès \(access)\n\(detail)"
                           self.updateButtons()
                       }
                   }
@@ -491,12 +495,12 @@ jobs:
           }
           MAXORA_FILE_3
           cat > 'README.md' <<'MAXORA_FILE_4'
-          # TranslateByMaxora — 0.1.0
+          # TranslateByMaxora — 0.2.0
 
           Prototype iPhone / iOS 26.0+. Français → russe → translittération latine.
           Le moteur Translation d’Apple fonctionne sur l’appareil avec les langues installées.
           Il n’est pas encore confirmé que ce moteur fonctionne dans le processus d’extension clavier.
-          Le clavier ne demande pas l’accès complet et ne communique pas avec un serveur.
+          Le clavier 0.2 conserve les restrictions iOS sans accès complet. Il essaie explicitement le moteur Apple à faible latence. En cas d’erreur, il affiche le domaine et le code d’erreur, sans enregistrer la phrase ni envoyer de texte vers un serveur.
 
           ## Compilation
           Sur macOS : xcodegen generate, puis xcodebuild -project TranslateByMaxora.xcodeproj -scheme TranslateByMaxora -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO build.
@@ -504,7 +508,7 @@ jobs:
 
           ## Essai sur l’iPhone
           1. Télécharger le français et le russe dans Traduire.
-          2. Signer et installer l’IPA localement avec AltStore Classic, en conservant l’extension clavier.
+          2. Signer et installer l’IPA localement avec iloader ou AltStore Classic, en conservant l’extension clavier.
           3. Ouvrir TranslateByMaxora et exécuter le test interne en mode avion.
           4. Ajouter le clavier depuis Réglages > Général > Clavier > Claviers.
           5. Le sélectionner dans Notes, saisir une courte phrase (au plus 180 caractères) et toucher FR → RU.
@@ -530,13 +534,17 @@ jobs:
                   let latin: String
               }
 
-              static func translate(_ text: String) async throws -> Result {
+              static func translate(_ text: String, preferLowLatency: Bool = false) async throws -> Result {
                   // This initializer cannot download missing language packs.
                   // Apple's Translation framework runs on device.
-                  let session = TranslationSession(
-                      installedSource: Locale.Language(identifier: "fr"),
-                      target: Locale.Language(identifier: "ru")
-                  )
+                  let source = Locale.Language(identifier: "fr")
+                  let target = Locale.Language(identifier: "ru")
+                  let session: TranslationSession
+                  if preferLowLatency {
+                      session = TranslationSession(installedSource: source, target: target, preferredStrategy: .lowLatency)
+                  } else {
+                      session = TranslationSession(installedSource: source, target: target)
+                  }
                   let response = try await session.translate(text)
                   return Result(
                       cyrillic: response.targetText,
@@ -602,8 +610,8 @@ jobs:
           settings:
             base:
               SWIFT_VERSION: "5.0"
-              MARKETING_VERSION: "0.1.0"
-              CURRENT_PROJECT_VERSION: "1"
+              MARKETING_VERSION: "0.2.0"
+              CURRENT_PROJECT_VERSION: "2"
               CODE_SIGNING_ALLOWED: "NO"
               TARGETED_DEVICE_FAMILY: "1"
           targets:
