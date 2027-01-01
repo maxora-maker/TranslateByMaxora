@@ -1,4 +1,4 @@
-# TranslateByMaxora 0.4.0 - accès complet facultatif et traduction locale
+# TranslateByMaxora 0.5.0 - traduction continue et clavier Maxora compact
 # Ce workflow contient les sources : aucun autre fichier n'est requis.
 name: Compiler TranslateByMaxora
 
@@ -61,7 +61,7 @@ jobs:
                                   .foregroundStyle(.teal)
                               Text("Clavier russe en alphabet latin")
                                   .font(.title2.bold())
-                              Text("Version 0.4 • Clavier Maxora et traduction sur l’appareil")
+                              Text("Version 0.5 • Traduction continue sur l’appareil")
                                   .foregroundStyle(.secondary)
 
                               GroupBox("Test hors ligne") {
@@ -114,7 +114,7 @@ jobs:
                                       Text("1. Réglages → Général → Clavier → Claviers.")
                                       Text("2. Ajouter un clavier → TranslateByMaxora.")
                                       Text("3. Ouvre Notes, puis sélectionne le clavier avec le globe.")
-                                      Text("4. Commence en mode manuel. Si le test est réussi, active AUTO. Maintiens une voyelle pour choisir un accent et utilise VIB pour les vibrations.")
+                                      Text("4. Écris en français : après deux secondes sans frappe, la traduction est automatique. Maintiens 123 pour choisir Son système, Vibration ou Silencieux, traduire immédiatement ou restaurer le français.")
                                       Text("L’accès complet est facultatif. En cas d’erreur dans Notes, ouvre Réglages → Général → Clavier → Claviers → TranslateByMaxora, puis autorise l’accès complet pour tester. Le clavier utilise uniquement la traduction sur l’appareil et n’envoie pas les textes. Tu peux désactiver cette permission à tout moment.")
                                           .font(.footnote)
                                           .foregroundStyle(.secondary)
@@ -122,7 +122,7 @@ jobs:
                                   .frame(maxWidth: .infinity, alignment: .leading)
                               }
                               GroupBox("Essai avant TikTok") {
-                                  Text("En mode avion, saisis une courte phrase en français dans Notes. Appuie sur RU ou active AUTO et attends deux secondes. Le texte doit être remplacé, sans être envoyé. Le bouton ↶ restaure la phrase si le contexte n’a pas changé.")
+                                  Text("En mode avion, saisis une phrase en français dans Notes et attends deux secondes. Continue ensuite la phrase : le clavier reprend son contexte français. Maintiens 123 pour restaurer le français si besoin. Les textes restent locaux. Si tu appuies sur Retour avant la traduction, appuie à nouveau après le résultat pour valider.")
                                       .frame(maxWidth: .infinity, alignment: .leading)
                               }
                           }
@@ -136,44 +136,40 @@ jobs:
           MAXORA_FILE_1
           cat > 'Keyboard/KeyboardViewController.swift' <<'MAXORA_FILE_3'
           import UIKit
-
+          
           @MainActor
           private final class MaxoraInputView: UIInputView, UIInputViewAudioFeedback {
               var enableInputClicksWhenVisible: Bool { true }
           }
-
+          
           @MainActor
           final class KeyboardViewController: UIInputViewController {
-              @MainActor
               private struct Cursor {
                   let id: UUID
                   let before: String?
                   let after: String?
                   let selection: String?
-
-                  init(_ proxy: UITextDocumentProxy) {
+          
+                  @MainActor init(_ proxy: UITextDocumentProxy) {
                       id = proxy.documentIdentifier
                       before = proxy.documentContextBeforeInput
                       after = proxy.documentContextAfterInput
                       selection = proxy.selectedText
                   }
-
-                  func matches(_ proxy: UITextDocumentProxy) -> Bool {
+          
+                  @MainActor func matches(_ proxy: UITextDocumentProxy) -> Bool {
                       id == proxy.documentIdentifier &&
                       before == proxy.documentContextBeforeInput &&
                       after == proxy.documentContextAfterInput &&
                       selection == proxy.selectedText
                   }
               }
-
-              private struct Undo {
-                  let original: String
-                  let replacement: String
-                  let cursor: Cursor
-              }
-
+          
               private enum KeyKind: Equatable { case text, control, accent }
-
+              private enum Page: Equatable { case letters, numbers, symbols, emoji }
+              private enum Caps: Equatable { case off, once, locked }
+              private enum FeedbackMode: String { case sound, vibration, silent }
+          
               private static let keyBackground = UIColor { traits in
                   traits.userInterfaceStyle == .dark
                       ? UIColor(red: 0.19, green: 0.24, blue: 0.30, alpha: 1)
@@ -190,104 +186,173 @@ jobs:
                       : UIColor(red: 0.92, green: 0.95, blue: 0.95, alpha: 1)
               }
               private static let accentColor = UIColor(red: 0.02, green: 0.43, blue: 0.46, alpha: 1)
-
-              private var auto = false
-              private var caps = false
-              private var alternate = false
-              private var accentOptions: [String] = []
-              private var hapticsEnabled = true
+          
+              private var page: Page = .letters
+              private var caps: Caps = .off
+              private var lastShiftTap: TimeInterval = 0
+              private var feedbackMode: FeedbackMode = .sound
               private var feedback: UIImpactFeedbackGenerator?
+              private var accentOptions: [String] = []
+              private var optionsVisible = false
+              private var correctAccents = true
               private var repeatDelete: Task<Void, Never>?
-              private var vibrationKey: UIButton?
-              private var buffer = ""
+              private var draft = TranslationDraft()
               private var savedCursor: Cursor?
-              private var undo: Undo?
               private var task: Task<Void, Never>?
               private var version = 0
               private var busy = false
-              private let status = UILabel()
+              private var spaceKey: UIButton?
+              private var toastTask: Task<Void, Never>?
+              private let toast = UILabel()
               private let container = UIStackView()
-              private var autoKey: UIButton?
-              private var translateKey: UIButton?
-              private var undoKey: UIButton?
-
+          
               override func loadView() {
                   view = MaxoraInputView(frame: .zero, inputViewStyle: .keyboard)
               }
-
+          
               override func viewDidLoad() {
                   super.viewDidLoad()
                   view.backgroundColor = Self.boardBackground
-                  hapticsEnabled = UserDefaults.standard.object(forKey: "maxora.haptics") as? Bool ?? true
+                  if let stored = UserDefaults.standard.string(forKey: "maxora.feedback"),
+                     let mode = FeedbackMode(rawValue: stored) { feedbackMode = mode }
+                  correctAccents = UserDefaults.standard.object(forKey: "maxora.correctAccents") as? Bool ?? true
                   feedback = UIImpactFeedbackGenerator(style: .light, view: view)
                   feedback?.prepare()
-                  let height = view.heightAnchor.constraint(equalToConstant: 316)
+                  let height = view.heightAnchor.constraint(equalToConstant: 264)
                   height.priority = UILayoutPriority(999)
                   height.isActive = true
                   container.axis = .vertical
-                  container.spacing = 5
+                  container.spacing = 6
                   container.translatesAutoresizingMaskIntoConstraints = false
                   view.addSubview(container)
                   NSLayoutConstraint.activate([
-                      container.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 5),
-                      container.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -5),
-                      container.topAnchor.constraint(equalTo: view.topAnchor, constant: 5),
-                      container.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -5)
+                      container.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 6),
+                      container.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -6),
+                      container.topAnchor.constraint(equalTo: view.topAnchor, constant: 6),
+                      container.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -6)
                   ])
-                  status.font = .systemFont(ofSize: 11, weight: .medium)
-                  status.textColor = .secondaryLabel
-                  status.textAlignment = .center
-                  status.numberOfLines = 3
-                  status.lineBreakMode = .byTruncatingTail
-                  status.text = "Mode manuel · saisis une phrase, puis RU"
-                  status.heightAnchor.constraint(equalToConstant: 43).isActive = true
-                  caps = naturalCaps()
+                  toast.font = .systemFont(ofSize: 12, weight: .semibold)
+                  toast.textAlignment = .center
+                  toast.textColor = .white
+                  toast.backgroundColor = Self.accentColor
+                  toast.numberOfLines = 3
+                  toast.layer.cornerRadius = 9
+                  toast.clipsToBounds = true
+                  toast.isUserInteractionEnabled = false
+                  toast.isHidden = true
+                  toast.translatesAutoresizingMaskIntoConstraints = false
+                  view.addSubview(toast)
+                  NSLayoutConstraint.activate([
+                      toast.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 8),
+                      toast.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -8),
+                      toast.topAnchor.constraint(equalTo: view.topAnchor, constant: 6),
+                      toast.heightAnchor.constraint(greaterThanOrEqualToConstant: 38)
+                  ])
+                  if isNumericField { page = .numbers }
+                  caps = naturalCaps() ? .once : .off
                   buildKeys()
               }
-
+          
+              override func viewWillAppear(_ animated: Bool) {
+                  super.viewWillAppear(animated)
+                  if isNumericField { page = .numbers }
+                  if caps != .locked { caps = naturalCaps() ? .once : .off }
+                  buildKeys()
+              }
+          
               override func viewWillDisappear(_ animated: Bool) {
                   super.viewWillDisappear(animated)
                   repeatDelete?.cancel()
                   repeatDelete = nil
                   accentOptions = []
+                  optionsVisible = false
                   cancelPending()
-                  buffer = ""
+                  clearDraft()
+                  toastTask?.cancel()
+                  toast.isHidden = true
+              }
+          
+              private var isNumericField: Bool {
+                  switch textDocumentProxy.keyboardType ?? .default {
+                  case .numberPad, .decimalPad, .phonePad, .namePhonePad, .asciiCapableNumberPad:
+                      return true
+                  default: return false
+                  }
+              }
+          
+              private var translationAllowed: Bool {
+                  if isNumericField { return false }
+                  switch textDocumentProxy.keyboardType ?? .default {
+                  case .emailAddress, .URL: return false
+                  default: return true
+                  }
+              }
+          
+              private func clearDraft() {
+                  draft.clear()
                   savedCursor = nil
-                  undo = nil
-                  updateButtons()
               }
-
-              // Only track text inserted through this keyboard. The proxy may expose only
-              // a limited suffix; if it is missing, never delete or replace anything.
-              private func syncBuffer() {
-                  if let savedCursor, !savedCursor.matches(textDocumentProxy) {
-                      buffer = ""
-                      self.savedCursor = nil
+          
+              // Never edit text after a context or cursor change. The host may expose only a suffix.
+              private func syncDraft() {
+                  if let savedCursor, !savedCursor.matches(textDocumentProxy) { clearDraft() }
+                  if !draft.visible.isEmpty,
+                     !(textDocumentProxy.documentContextBeforeInput?.hasSuffix(draft.visible) ?? false) {
+                      clearDraft()
                   }
-                  if let undo, !undo.cursor.matches(textDocumentProxy) {
-                      self.undo = nil
-                  }
+                  if !translationAllowed { clearDraft() }
               }
-
+          
+              private func rememberCursor() {
+                  savedCursor = draft.visible.isEmpty ? nil : Cursor(textDocumentProxy)
+              }
+          
               private func cancelPending() {
                   version += 1
                   task?.cancel()
                   task = nil
                   busy = false
-                  updateButtons()
+                  updateSpace()
               }
-
-              // Public UIKit feedback only. A keyboard extension may suppress it at runtime.
-              private func tapFeedback() {
-                  UIDevice.current.playInputClick()
-                  if hapticsEnabled {
-                      feedback?.impactOccurred(intensity: 0.35)
-                      feedback?.prepare()
+          
+              private func updateSpace() {
+                  spaceKey?.configuration?.title = busy ? "Traduction…" : "espace"
+              }
+          
+              private func notice(_ message: String, duration: UInt64 = 2_500_000_000) {
+                  toastTask?.cancel()
+                  toast.text = message
+                  toast.isHidden = false
+                  view.bringSubviewToFront(toast)
+                  UIAccessibility.post(notification: .announcement, argument: message)
+                  toastTask = Task { @MainActor [weak self] in
+                      do { try await Task.sleep(nanoseconds: duration) } catch { return }
+                      self?.toast.isHidden = true
                   }
               }
-
+          
+              // No private APIs or prerecorded imitations of Apple's sounds.
+              // UIKit decides whether the actual system keyboard click is audible.
+              private func tapFeedback() {
+                  switch feedbackMode {
+                  case .sound:
+                      UIDevice.current.playInputClick()
+                  case .vibration:
+                      feedback?.impactOccurred(intensity: 0.35)
+                      feedback?.prepare()
+                  case .silent:
+                      break
+                  }
+              }
+          
               private func naturalCaps() -> Bool {
                   let proxy = textDocumentProxy
+                  switch proxy.autocapitalizationType ?? .sentences {
+                  case .none: return false
+                  case .allCharacters: return true
+                  case .words: return !(proxy.hasText) || (proxy.documentContextBeforeInput?.last?.isWhitespace ?? false)
+                  default: break
+                  }
                   if !proxy.hasText { return true }
                   guard let before = proxy.documentContextBeforeInput else { return false }
                   let trimmed = before.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -295,7 +360,16 @@ jobs:
                   guard let last = trimmed.last, let tail = before.last else { return false }
                   return tail.isWhitespace && ".!?".contains(last)
               }
-
+          
+              private func refreshCaps() {
+                  guard caps != .locked else { return }
+                  let next: Caps = naturalCaps() ? .once : .off
+                  if next != caps {
+                      caps = next
+                      if page == .letters && !optionsVisible && accentOptions.isEmpty { buildKeys() }
+                  }
+              }
+          
               private func button(_ title: String, kind: KeyKind = .control,
                                   _ onPress: @escaping () -> Void) -> UIButton {
                   let b = UIButton(type: .system)
@@ -305,12 +379,12 @@ jobs:
                       (kind == .text ? Self.keyBackground : Self.controlBackground)
                   config.baseForegroundColor = kind == .accent ? .white : .label
                   config.cornerStyle = .fixed
-                  config.background.cornerRadius = 9
+                  config.background.cornerRadius = 10
                   config.contentInsets = NSDirectionalEdgeInsets(top: 2, leading: 1, bottom: 2, trailing: 1)
                   config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
                       var attributes = incoming
-                      attributes.font = .systemFont(ofSize: kind == .text ? 22 : (title.count > 2 ? 12 : 17),
-                                                    weight: kind == .text ? .regular : .semibold)
+                      let size: CGFloat = kind == .text && title.count <= 2 ? 23 : (title.count > 3 ? 13 : 17)
+                      attributes.font = .systemFont(ofSize: size, weight: kind == .text ? .regular : .semibold)
                       return attributes
                   }
                   b.configuration = config
@@ -320,7 +394,7 @@ jobs:
                   }, for: .touchUpInside)
                   return b
               }
-
+          
               private func row(_ buttons: [UIButton]) -> UIStackView {
                   let s = UIStackView(arrangedSubviews: buttons)
                   s.axis = .horizontal
@@ -328,23 +402,33 @@ jobs:
                   s.distribution = .fillEqually
                   return s
               }
-
+          
+              private func addRows(_ rows: [UIStackView]) {
+                  for r in rows { container.addArrangedSubview(r) }
+                  if let first = rows.first {
+                      for other in rows.dropFirst() {
+                          other.heightAnchor.constraint(equalTo: first.heightAnchor).isActive = true
+                      }
+                  }
+              }
+          
               private func variants(_ text: String) -> [String] {
                   let accents: [String: [String]] = [
                       "a": ["à", "â", "ä", "æ"], "e": ["é", "è", "ê", "ë"],
                       "i": ["î", "ï"], "o": ["ô", "ö", "œ"],
-                      "u": ["ù", "û", "ü"], "y": ["ÿ"], "c": ["ç"]
+                      "u": ["ù", "û", "ü"], "y": ["ÿ"], "c": ["ç"],
+                      "'": ["’", "‘", "«", "»"], ".": ["…", "!", "?"]
                   ]
                   let lower = text.lowercased()
                   guard let options = accents[lower] else { return [] }
                   return text != lower ? options.map { $0.uppercased() } : options
               }
-
+          
               private func letter(_ value: String) -> UIButton {
                   let b = button(value, kind: .text) { [weak self] in self?.type(value) }
                   b.accessibilityIdentifier = value
                   if !variants(value).isEmpty {
-                      b.accessibilityHint = "Maintiens la touche pour afficher les accents."
+                      b.accessibilityHint = "Appui prolongé : autres caractères."
                       let gesture = UILongPressGestureRecognizer(target: self, action: #selector(accentHeld(_:)))
                       gesture.minimumPressDuration = 0.38
                       gesture.cancelsTouchesInView = true
@@ -352,7 +436,7 @@ jobs:
                   }
                   return b
               }
-
+          
               @objc private func accentHeld(_ sender: UILongPressGestureRecognizer) {
                   guard sender.state == .began,
                         let value = sender.view?.accessibilityIdentifier else { return }
@@ -361,10 +445,36 @@ jobs:
                   cancelPending()
                   tapFeedback()
                   accentOptions = [value] + choices
-                  status.text = "Choisis une lettre accentuée"
                   buildKeys()
               }
-
+          
+              @objc private func optionsHeld(_ sender: UILongPressGestureRecognizer) {
+                  guard sender.state == .began else { return }
+                  cancelPending()
+                  syncDraft()
+                  tapFeedback()
+                  optionsVisible = true
+                  buildKeys()
+              }
+          
+              @objc private func moveCursor(_ sender: UIPanGestureRecognizer) {
+                  switch sender.state {
+                  case .began:
+                      cancelPending()
+                      clearDraft()
+                  case .changed:
+                      let distance = sender.translation(in: view).x
+                      let steps = Int(distance / 12)
+                      if steps != 0 {
+                          textDocumentProxy.adjustTextPosition(byCharacterOffset: steps)
+                          sender.setTranslation(.zero, in: view)
+                      }
+                  case .ended, .cancelled, .failed:
+                      refreshCaps()
+                  default: break
+                  }
+              }
+          
               @objc private func deleteHeld(_ sender: UILongPressGestureRecognizer) {
                   switch sender.state {
                   case .began:
@@ -374,7 +484,7 @@ jobs:
                       erase()
                       repeatDelete = Task { @MainActor [weak self] in
                           while !Task.isCancelled {
-                              do { try await Task.sleep(nanoseconds: 120_000_000) } catch { return }
+                              do { try await Task.sleep(nanoseconds: 115_000_000) } catch { return }
                               guard let self, self.view.window != nil,
                                     self.textDocumentProxy.documentIdentifier == id,
                                     self.textDocumentProxy.hasText else { return }
@@ -385,11 +495,10 @@ jobs:
                   case .ended, .cancelled, .failed:
                       repeatDelete?.cancel()
                       repeatDelete = nil
-                  default:
-                      break
+                  default: break
                   }
               }
-
+          
               private func deleteButton() -> UIButton {
                   let b = button("⌫") { [weak self] in self?.erase() }
                   b.accessibilityLabel = "Effacer"
@@ -400,17 +509,79 @@ jobs:
                   b.addGestureRecognizer(press)
                   return b
               }
-
+          
+              private func shift() {
+                  if page == .numbers || page == .symbols {
+                      page = page == .numbers ? .symbols : .numbers
+                  } else {
+                      let now = ProcessInfo.processInfo.systemUptime
+                      if caps == .locked {
+                          caps = .off
+                          lastShiftTap = 0
+                      } else if now - lastShiftTap < 0.35 {
+                          caps = .locked
+                          lastShiftTap = 0
+                      } else {
+                          caps = caps == .off ? .once : .off
+                          lastShiftTap = now
+                      }
+                  }
+                  buildKeys()
+              }
+          
+              private func closePanel() {
+                  optionsVisible = false
+                  accentOptions = []
+                  buildKeys()
+                  requestTranslation(delay: true)
+              }
+          
+              private func chooseFeedback(_ mode: FeedbackMode) {
+                  feedbackMode = mode
+                  UserDefaults.standard.set(mode.rawValue, forKey: "maxora.feedback")
+                  closePanel()
+              }
+          
               private func buildKeys() {
                   for old in container.arrangedSubviews {
                       container.removeArrangedSubview(old)
                       old.removeFromSuperview()
                   }
-                  container.addArrangedSubview(status)
-
-                  let top: UIStackView
+                  spaceKey = nil
+          
+                  if optionsVisible {
+                      let sounds = button("Son système", kind: feedbackMode == .sound ? .accent : .control) { [weak self] in self?.chooseFeedback(.sound) }
+                      let haptic = button("Vibration", kind: feedbackMode == .vibration ? .accent : .control) { [weak self] in self?.chooseFeedback(.vibration) }
+                      let silent = button("Silencieux", kind: feedbackMode == .silent ? .accent : .control) { [weak self] in self?.chooseFeedback(.silent) }
+                      let spelling = button(correctAccents ? "Correction accents ✓" : "Correction accents", kind: correctAccents ? .accent : .control) { [weak self] in
+                          guard let self else { return }
+                          self.correctAccents.toggle()
+                          UserDefaults.standard.set(self.correctAccents, forKey: "maxora.correctAccents")
+                          self.buildKeys()
+                      }
+                      let translate = button("Traduire maintenant", kind: .accent) { [weak self] in
+                          guard let self else { return }
+                          self.optionsVisible = false
+                          self.buildKeys()
+                          self.draft.requestAgain()
+                          self.requestTranslation(delay: false)
+                      }
+                      translate.isEnabled = draft.canTranslate && translationAllowed
+                      let restore = button(draft.canRestore ? "Restaurer le français" : "Garder le français") { [weak self] in
+                          guard let self else { return }
+                          self.optionsVisible = false
+                          self.buildKeys()
+                          if self.draft.canRestore { self.restoreOriginal() }
+                          else { self.cancelPending(); self.clearDraft() }
+                      }
+                      restore.isEnabled = draft.canRestore || draft.dirty
+                      let close = button("Revenir au clavier") { [weak self] in self?.closePanel() }
+                      addRows([row([sounds, haptic, silent]), row([spelling]), row([translate, restore]), row([close])])
+                      return
+                  }
+          
                   if !accentOptions.isEmpty {
-                      var choices: [UIButton] = accentOptions.map { value in
+                      let choices = accentOptions.map { value in
                           button(value, kind: .text) { [weak self] in
                               guard let self else { return }
                               self.accentOptions = []
@@ -418,199 +589,208 @@ jobs:
                               self.buildKeys()
                           }
                       }
-                      choices.append(button("✕") { [weak self] in
-                          guard let self else { return }
-                          self.accentOptions = []
-                          self.status.text = self.auto ? "Auto · 2 secondes après la frappe" : "Mode manuel · touche FR → RU"
-                          self.buildKeys()
-                          if self.auto { self.requestTranslation(delay: true) }
-                      })
-                      autoKey = nil
-                      translateKey = nil
-                      undoKey = nil
-                      vibrationKey = nil
-                      top = row(choices)
-                  } else {
-                      let mode = button(auto ? "AUTO ✓" : "AUTO", kind: auto ? .accent : .control) { [weak self] in
-                          self?.toggleAuto()
-                      }
-                      autoKey = mode
-                      let translate = button("FR → RU", kind: .accent) { [weak self] in
-                          self?.requestTranslation(delay: false)
-                      }
-                      translateKey = translate
-                      let restore = button("↶") { [weak self] in self?.restoreOriginal() }
-                      restore.accessibilityLabel = "Restaurer le texte français"
-                      undoKey = restore
-                      let vibration = button(hapticsEnabled ? "VIB ✓" : "VIB off",
-                                             kind: hapticsEnabled ? .accent : .control) { [weak self] in
-                          guard let self else { return }
-                          self.hapticsEnabled.toggle()
-                          UserDefaults.standard.set(self.hapticsEnabled, forKey: "maxora.haptics")
-                          if self.hapticsEnabled {
-                              self.feedback?.impactOccurred(intensity: 0.35)
-                              self.feedback?.prepare()
-                          }
-                          self.updateButtons()
-                      }
-                      vibration.accessibilityLabel = hapticsEnabled ? "Désactiver les vibrations" : "Activer les vibrations"
-                      vibrationKey = vibration
-                      top = row([mode, translate, restore, vibration])
+                      container.addArrangedSubview(row(choices))
+                      container.addArrangedSubview(row([button("Annuler") { [weak self] in self?.closePanel() }]))
+                      return
                   }
-                  container.addArrangedSubview(top)
-                  top.heightAnchor.constraint(equalToConstant: 35).isActive = true
-
-                  let lines = alternate
-                      ? ["1234567890", "@#€%&*()-+", "!?.,:;/'"]
-                      : ["azertyuiop", "qsdfghjklm", "wxcvbn,."]
-                  var previousRow: UIStackView?
+          
+                  let lines: [[String]]
+                  switch page {
+                  case .letters: lines = ["azertyuiop", "qsdfghjklm", "wxcvbn,."].map { $0.map(String.init) }
+                  case .numbers: lines = ["1234567890", "@#€%&*()-+", "!?.,:;/'"].map { $0.map(String.init) }
+                  case .symbols: lines = [
+                      ["[", "]", "{", "}", "#", "%", "^", "*", "+", "="],
+                      ["_", "\\", "|", "~", "<", ">", "£", "$", "¥", "•"],
+                      ["«", "»", "…", "©", "®", "°", "´", "\""]
+                  ]
+                  case .emoji: lines = [
+                      ["😀","😂","🤣","😊","😍","🥰","😎","🤔","🙃","😭"],
+                      ["😅","😳","😡","🤩","🥳","😴","🙄","💀","🔥","❤️"],
+                      ["👍","👎","👏","🙏","💪","👌","✌️","🎉"]
+                  ]
+                  }
+                  var rows: [UIStackView] = []
                   for (index, line) in lines.enumerated() {
-                      var keys = line.map { character -> UIButton in
-                          let value = caps && !alternate ? String(character).uppercased() : String(character)
-                          return letter(value)
+                      var keys = line.map { value in
+                          letter(page == .letters && caps != .off ? value.uppercased() : value)
                       }
                       if index == 2 {
-                          let shift = button(alternate ? "ABC" : (caps ? "⇧ ✓" : "⇧"),
-                                             kind: caps && !alternate ? .accent : .control) { [weak self] in
-                              guard let self else { return }
-                              if self.alternate {
-                                  self.alternate = false
-                                  self.caps = self.naturalCaps()
-                              } else {
-                                  self.caps.toggle()
-                              }
-                              self.accentOptions = []
-                              self.buildKeys()
+                          let title: String
+                          switch page {
+                          case .letters: title = caps == .locked ? "⇪" : "⇧"
+                          case .numbers: title = "#+="
+                          case .symbols: title = "123"
+                          case .emoji: title = "ABC"
                           }
-                          shift.accessibilityLabel = alternate ? "Lettres" : "Majuscule"
-                          keys.insert(shift, at: 0)
+                          let shiftKey = button(title, kind: page == .letters && caps != .off ? .accent : .control) { [weak self] in
+                              guard let self else { return }
+                              if self.page == .emoji {
+                                  self.page = .letters
+                                  self.buildKeys()
+                              } else { self.shift() }
+                          }
+                          shiftKey.accessibilityLabel = page == .letters ? "Majuscule, double appui pour verrouiller" : "Changer de page"
+                          keys.insert(shiftKey, at: 0)
                           keys.append(deleteButton())
                       }
-                      let keyRow = row(keys)
-                      container.addArrangedSubview(keyRow)
-                      if let previousRow {
-                          keyRow.heightAnchor.constraint(equalTo: previousRow.heightAnchor).isActive = true
-                      }
-                      previousRow = keyRow
+                      rows.append(row(keys))
                   }
-
-                  let globe = button("🌐") { [weak self] in self?.advanceToNextInputMode() }
-                  globe.accessibilityLabel = "Changer de clavier"
-                  let symbols = button(alternate ? "ABC" : "123") { [weak self] in
+          
+                  var bottomKeys: [UIButton] = []
+                  if needsInputModeSwitchKey {
+                      let globe = button("🌐") {}
+                      globe.accessibilityLabel = "Changer de clavier"
+                      globe.addTarget(self, action: #selector(handleInputModeList(from:with:)), for: .allTouchEvents)
+                      bottomKeys.append(globe)
+                  }
+                  let symbols = button(page == .numbers || page == .symbols ? "ABC" : "123") { [weak self] in
                       guard let self else { return }
-                      self.alternate.toggle()
-                      self.accentOptions = []
-                      if !self.alternate { self.caps = self.naturalCaps() }
+                      self.page = self.page == .numbers || self.page == .symbols ? .letters : .numbers
                       self.buildKeys()
                   }
+                  symbols.accessibilityHint = "Maintiens pour régler les sons, les vibrations et la traduction."
+                  let panel = UILongPressGestureRecognizer(target: self, action: #selector(optionsHeld(_:)))
+                  panel.minimumPressDuration = 0.45
+                  panel.cancelsTouchesInView = true
+                  symbols.addGestureRecognizer(panel)
+                  bottomKeys.append(symbols)
+                  let emoji = button(page == .emoji ? "ABC" : "☺") { [weak self] in
+                      guard let self else { return }
+                      self.page = self.page == .emoji ? .letters : .emoji
+                      self.buildKeys()
+                  }
+                  emoji.accessibilityLabel = "Émojis"
+                  bottomKeys.append(emoji)
                   let space = button("espace", kind: .text) { [weak self] in self?.type(" ") }
-                  let apostrophe = button("’", kind: .text) { [weak self] in self?.type("'") }
-                  let enter = button("↵") { [weak self] in self?.newLine() }
-                  enter.accessibilityLabel = "Retour"
-                  let bottom = UIStackView(arrangedSubviews: [globe, symbols, space, apostrophe, enter])
+                  space.accessibilityHint = "Glisse horizontalement pour déplacer le curseur."
+                  let drag = UIPanGestureRecognizer(target: self, action: #selector(moveCursor(_:)))
+                  drag.maximumNumberOfTouches = 1
+                  drag.cancelsTouchesInView = true
+                  space.addGestureRecognizer(drag)
+                  spaceKey = space
+                  bottomKeys.append(space)
+                  bottomKeys.append(letter("'"))
+                  let enter = button(returnTitle(), kind: .accent) { [weak self] in self?.newLine() }
+                  enter.accessibilityLabel = returnTitle()
+                  bottomKeys.append(enter)
+                  let bottom = UIStackView(arrangedSubviews: bottomKeys)
                   bottom.axis = .horizontal
                   bottom.spacing = 4
                   bottom.distribution = .fill
-                  space.widthAnchor.constraint(equalTo: bottom.widthAnchor, multiplier: 0.41).isActive = true
-                  for key in [symbols, apostrophe, enter] {
-                      key.widthAnchor.constraint(equalTo: globe.widthAnchor).isActive = true
+                  space.widthAnchor.constraint(equalTo: bottom.widthAnchor, multiplier: 0.38).isActive = true
+                  enter.widthAnchor.constraint(equalTo: bottom.widthAnchor, multiplier: 0.17).isActive = true
+                  let small = bottomKeys.filter { $0 !== space && $0 !== enter }
+                  if let first = small.first {
+                      for key in small.dropFirst() { key.widthAnchor.constraint(equalTo: first.widthAnchor).isActive = true }
                   }
-                  container.addArrangedSubview(bottom)
-                  bottom.heightAnchor.constraint(equalToConstant: 46).isActive = true
-                  updateButtons()
+                  rows.append(bottom)
+                  addRows(rows)
+                  updateSpace()
               }
-
-              private func updateButtons() {
-                  translateKey?.isEnabled = !buffer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !busy
-                  undoKey?.isEnabled = undo != nil && !busy
-                  if let b = autoKey {
-                      b.configuration?.title = auto ? "AUTO ✓" : "AUTO"
-                      b.configuration?.baseBackgroundColor = auto ? Self.accentColor : Self.controlBackground
-                      b.configuration?.baseForegroundColor = auto ? .white : .label
-                  }
-                  if let b = vibrationKey {
-                      b.configuration?.title = hapticsEnabled ? "VIB ✓" : "VIB off"
-                      b.configuration?.baseBackgroundColor = hapticsEnabled ? Self.accentColor : Self.controlBackground
-                      b.configuration?.baseForegroundColor = hapticsEnabled ? .white : .label
-                      b.accessibilityLabel = hapticsEnabled ? "Désactiver les vibrations" : "Activer les vibrations"
+          
+              private func returnTitle() -> String {
+                  switch textDocumentProxy.returnKeyType ?? .default {
+                  case .send: return "Envoyer"
+                  case .search: return "Rechercher"
+                  case .go: return "Accéder"
+                  case .next: return "Suivant"
+                  case .done: return "OK"
+                  default: return "↵"
                   }
               }
-
-              private func toggleAuto() {
-                  cancelPending()
-                  auto.toggle()
-                  status.text = auto ? "Auto · 2 secondes après la frappe" : "Mode manuel · touche FR → RU"
-                  updateButtons()
-                  if auto { requestTranslation(delay: true) }
+          
+              // Only accent-only corrections from the system's French dictionary; never change
+              // names, slang, or spellings to an unrelated suggestion.
+              private func correctLastWord() {
+                  guard correctAccents, translationAllowed,
+                        textDocumentProxy.autocorrectionType != .no else { return }
+                  let word = String(draft.rawTail.reversed().prefix(while: { $0.isLetter }).reversed())
+                  guard word.count >= 3, word == word.lowercased(),
+                        let language = UITextChecker.availableLanguages.first(where: { $0.hasPrefix("fr") }) else { return }
+                  let range = NSRange(location: 0, length: (word as NSString).length)
+                  let checker = UITextChecker()
+                  let wrong = checker.rangeOfMisspelledWord(in: word, range: range,
+                      startingAt: 0, wrap: false, language: language)
+                  guard wrong.location != NSNotFound, wrong == range else { return }
+                  let folded = word.folding(options: [.diacriticInsensitive], locale: Locale(identifier: "fr"))
+                  let matches = (checker.guesses(forWordRange: range, in: word, language: language) ?? []).filter {
+                      $0.folding(options: [.diacriticInsensitive], locale: Locale(identifier: "fr")) == folded
+                  }
+                  guard matches.count == 1, let corrected = matches.first, corrected != word,
+                        textDocumentProxy.documentContextBeforeInput?.hasSuffix(draft.visible) == true else { return }
+                  for _ in word {
+                      textDocumentProxy.deleteBackward()
+                      draft.eraseRawCharacter()
+                  }
+                  textDocumentProxy.insertText(corrected)
+                  draft.append(corrected)
               }
-
+          
               private func type(_ value: String) {
                   cancelPending()
-                  syncBuffer()
+                  syncDraft()
                   let proxy = textDocumentProxy
-                  if let selected = proxy.selectedText, !selected.isEmpty { buffer = "" }
-                  undo = nil
-                  proxy.insertText(value)
-                  buffer += value
-                  // Capped to prevent touching text whose beginning might be inaccessible.
-                  if buffer.count > 180 { buffer = "" }
-                  savedCursor = Cursor(proxy)
-                  let nextCaps = naturalCaps()
-                  if !alternate && caps != nextCaps {
-                      caps = nextCaps
-                      buildKeys()
+                  if let selected = proxy.selectedText, !selected.isEmpty { clearDraft() }
+                  var inserted = value
+                  if value == " " && translationAllowed {
+                      // Double space after a word inserts a period and a space.
+                      if draft.rawTail.hasSuffix(" "),
+                         let previous = draft.french.dropLast().last, previous.isLetter || previous.isNumber,
+                         proxy.documentContextBeforeInput?.hasSuffix(draft.visible) == true {
+                          proxy.deleteBackward()
+                          draft.eraseRawCharacter()
+                          inserted = ". "
+                      } else {
+                          correctLastWord()
+                      }
                   }
-                  status.text = auto ? "Auto · 2 secondes après la frappe" : "Mode manuel · touche FR → RU"
-                  updateButtons()
-                  if auto { requestTranslation(delay: true) }
+                  proxy.insertText(inserted)
+                  if translationAllowed { draft.append(inserted) }
+                  rememberCursor()
+                  lastShiftTap = 0
+                  refreshCaps()
+                  requestTranslation(delay: true)
               }
-
+          
               private func erase() {
                   cancelPending()
-                  syncBuffer()
+                  syncDraft()
                   let proxy = textDocumentProxy
                   if let selected = proxy.selectedText, !selected.isEmpty {
-                      buffer = ""
-                  } else if let before = proxy.documentContextBeforeInput,
-                            !buffer.isEmpty, before.hasSuffix(buffer) {
-                      buffer.removeLast()
+                      clearDraft()
                   } else {
-                      buffer = ""
+                      draft.eraseRawCharacter()
                   }
                   proxy.deleteBackward()
-                  savedCursor = Cursor(proxy)
-                  undo = nil
-                  updateButtons()
-                  if auto { requestTranslation(delay: true) }
+                  rememberCursor()
+                  refreshCaps()
+                  requestTranslation(delay: true)
               }
-
+          
               private func newLine() {
-                  // A return key might send text in some apps. Never invoke it automatically.
-                  cancelPending()
-                  buffer = ""
-                  savedCursor = nil
-                  undo = nil
-                  textDocumentProxy.insertText("\n")
-                  if !alternate && !caps {
-                      caps = true
-                      buildKeys()
-                  }
-                  updateButtons()
-              }
-
-              private func requestTranslation(delay: Bool) {
-                  cancelPending()
-                  syncBuffer()
-                  let original = buffer
-                  guard original.count >= 2,
-                        original.count <= 180,
-                        original.rangeOfCharacter(from: .letters) != nil,
-                        let before = textDocumentProxy.documentContextBeforeInput,
-                        before.hasSuffix(original),
-                        textDocumentProxy.selectedText?.isEmpty ?? true else {
-                      if !delay { status.text = "Saisis une nouvelle phrase courte ici." }
+                  syncDraft()
+                  // The first tap finishes a pending translation instead of accidentally sending French.
+                  // Never send or insert a return automatically once the result arrives.
+                  if translationAllowed && draft.dirty && draft.canTranslate {
+                      requestTranslation(delay: false, returnRequested: true)
                       return
                   }
+                  cancelPending()
+                  clearDraft()
+                  textDocumentProxy.insertText("\n")
+                  refreshCaps()
+              }
+          
+              private func requestTranslation(delay: Bool, returnRequested: Bool = false) {
+                  cancelPending()
+                  syncDraft()
+                  guard !optionsVisible, accentOptions.isEmpty, translationAllowed,
+                        draft.dirty, draft.canTranslate,
+                        let before = textDocumentProxy.documentContextBeforeInput,
+                        before.hasSuffix(draft.visible),
+                        textDocumentProxy.selectedText?.isEmpty ?? true else { return }
+                  let original = draft.french
+                  let expectedVisible = draft.visible
                   let snapshot = Cursor(textDocumentProxy)
                   let token = version
                   task = Task { @MainActor [weak self] in
@@ -618,135 +798,139 @@ jobs:
                       do {
                           if delay { try await Task.sleep(nanoseconds: 2_000_000_000) }
                           guard !Task.isCancelled, self.version == token,
-                                snapshot.matches(self.textDocumentProxy), self.buffer == original else { return }
+                                snapshot.matches(self.textDocumentProxy),
+                                self.draft.french == original, self.draft.visible == expectedVisible else { return }
                           self.busy = true
-                          self.status.text = "Traduction locale…"
-                          self.updateButtons()
-                          let result = try await OfflineTranslator.translate(original, preferLowLatency: true)
+                          self.updateSpace()
+                          let result = try await OfflineTranslator.translate(original)
                           try Task.checkCancellation()
                           guard self.version == token,
                                 snapshot.matches(self.textDocumentProxy),
-                                self.buffer == original,
-                                let before = self.textDocumentProxy.documentContextBeforeInput,
-                                before.hasSuffix(original) else {
+                                self.draft.french == original, self.draft.visible == expectedVisible,
+                                self.textDocumentProxy.documentContextBeforeInput?.hasSuffix(expectedVisible) == true else {
                               if self.version == token {
-                                  self.status.text = "Texte modifié · aucune traduction insérée."
                                   self.busy = false
-                                  self.updateButtons()
+                                  self.updateSpace()
+                                  self.clearDraft()
                               }
                               return
                           }
-                          let trailing = String(original.reversed().prefix(while: { $0 == " " }).reversed())
-                          let replacement = result.latin.trimmingCharacters(in: .whitespacesAndNewlines) + trailing
-                          guard !replacement.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                          let leading = String(original.prefix(while: { $0.isWhitespace }))
+                          let trailing = String(original.reversed().prefix(while: { $0.isWhitespace }).reversed())
+                          let translated = result.latin.trimmingCharacters(in: .whitespacesAndNewlines)
+                          guard !translated.isEmpty else {
                               self.busy = false
-                              self.status.text = "Pas de résultat · texte conservé."
-                              self.updateButtons()
+                              self.updateSpace()
+                              self.notice("Traduction vide · texte conservé")
                               return
                           }
-                          // Compare exact context immediately before modifying.
+                          let replacement = leading + translated + trailing
                           let proxy = self.textDocumentProxy
-                          for _ in original { proxy.deleteBackward() }
-                          proxy.insertText(replacement)
-                          self.buffer = ""
-                          self.savedCursor = nil
-                          self.undo = Undo(original: original, replacement: replacement, cursor: Cursor(proxy))
+                          // The exact suffix and the cursor were just checked before replacing.
+                          if replacement != expectedVisible {
+                              for _ in expectedVisible { proxy.deleteBackward() }
+                              proxy.insertText(replacement)
+                          }
+                          self.draft.accept(replacement)
+                          self.rememberCursor()
                           self.busy = false
-                          self.status.text = "Russe latin · ↶ pour restaurer"
-                          self.updateButtons()
+                          self.updateSpace()
+                          if returnRequested { self.notice("Traduit. Appuie à nouveau pour valider.") }
+                          if self.caps != .locked { self.refreshCaps() }
                       } catch {
                           guard !Task.isCancelled, self.version == token else { return }
                           self.busy = false
+                          self.updateSpace()
                           let info = error as NSError
                           let access = self.hasFullAccess ? "complet" : "limité"
-                          let detail = (info.userInfo[NSUnderlyingErrorKey] as? NSError).map { "\($0.domain) #\($0.code)" } ?? info.localizedDescription
-                          self.status.text = "Erreur \(info.domain) #\(info.code) · accès \(access)\n\(detail)"
-                          self.updateButtons()
+                          self.notice("Erreur \(info.domain) #\(info.code) · accès \(access)", duration: 7_000_000_000)
                       }
                   }
               }
-
+          
               private func restoreOriginal() {
                   cancelPending()
-                  guard let undo,
-                        undo.cursor.matches(textDocumentProxy),
-                        let before = textDocumentProxy.documentContextBeforeInput,
-                        before.hasSuffix(undo.replacement),
-                        textDocumentProxy.selectedText?.isEmpty ?? true else {
-                      self.undo = nil
-                      status.text = "Contexte changé · restauration annulée."
-                      updateButtons()
-                      return
-                  }
+                  syncDraft()
+                  guard draft.canRestore, let savedCursor,
+                        savedCursor.matches(textDocumentProxy),
+                        textDocumentProxy.documentContextBeforeInput?.hasSuffix(draft.visible) == true,
+                        textDocumentProxy.selectedText?.isEmpty ?? true else { return }
                   let proxy = textDocumentProxy
-                  for _ in undo.replacement { proxy.deleteBackward() }
-                  proxy.insertText(undo.original)
-                  buffer = undo.original
-                  savedCursor = Cursor(proxy)
-                  self.undo = nil
-                  auto = false
-                  status.text = "Texte français restauré · auto en pause"
-                  updateButtons()
+                  for _ in draft.visible { proxy.deleteBackward() }
+                  proxy.insertText(draft.french)
+                  draft.restored()
+                  rememberCursor()
+                  refreshCaps()
               }
           }
           MAXORA_FILE_3
           cat > 'README.md' <<'MAXORA_FILE_4'
-          # TranslateByMaxora — 0.4.0
-
+          # TranslateByMaxora — 0.5.0
+          
           Prototype iPhone / iOS 26.0+. Français → russe → translittération latine.
-          Le moteur Translation d’Apple fonctionne sur l’appareil avec les langues installées.
-          Il n’est pas encore confirmé que ce moteur fonctionne dans le processus d’extension clavier.
-          Le clavier 0.4 permet de choisir l’accès complet dans les réglages iOS, sans l’activer automatiquement. Cette autorisation élargit les capacités de l’extension, notamment l’accès réseau, mais le code de Maxora ne transmet pas les textes et utilise uniquement le moteur Translation d’Apple avec les langues installées sur l’appareil. Aucun client réseau, service distant ni journalisation des phrases n’est ajouté. Le clavier reste utilisable avec l’accès complet désactivé ; le fonctionnement du moteur de traduction dans les deux modes reste à tester sur l’iPhone. Il conserve la disposition AZERTY Maxora, les accents, l’effacement continu, les majuscules, les couleurs clair/sombre et les vibrations réglables. Le moteur à faible latence est sélectionné à partir d’iOS 26.4. En cas d’erreur, le clavier affiche le domaine et le code d’erreur.
-
-          ## Compilation
-          Sur macOS : xcodegen generate, puis xcodebuild -project TranslateByMaxora.xcodeproj -scheme TranslateByMaxora -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO build.
-          Le fichier build.yml fourni génère et compile automatiquement ce projet sur GitHub Actions, teste la translittération et fabrique un IPA non signé avec l’extension embarquée.
-
-          ## Essai sur l’iPhone
+          La version 0.4 a été testée avec succès par l’utilisateur dans l’extension clavier. La version 0.5 doit être vérifiée à son tour sur l’iPhone.
+          
+          ## Nouveautés
+          - Traduction automatique après deux secondes de pause, sans barre AUTO ni statut permanent.
+          - La phrase française est conservée uniquement en mémoire pour retranscrire la phrase complète lorsque l’utilisateur reprend la frappe, sous réserve du contexte disponible auprès d’iOS. Elle n’est pas journalisée ni persistée.
+          - À partir d’iOS 26.4, préférence pour la stratégie Apple highFidelity (Apple Intelligence si disponible pour ces langues), avec retour au moteur local lowLatency si nécessaire. Aucune API distante ; aucune transmission des phrases à un serveur.
+          - Clavier AZERTY Maxora compact, majuscules automatiques et verrouillage par double appui, appui prolongé pour les accents, chiffres et deux pages de symboles, une sélection d’émojis, effacement continu, double-espace pour un point, déplacement horizontal du curseur depuis l’espace, correction prudente des accents via le dictionnaire système.
+          - Maintenir 123/ABC pour choisir son système, vibration ou silence, demander la traduction immédiatement et restaurer le français. Les modes son et vibration sont exclusifs. Le clic est fourni par UIKit et respecte les réglages de son du système ; une extension n’a pas d’accès public fiable aux réglages de son/haptique ou à l’état silencieux pour changer automatiquement de mode.
+          - Dans les champs email, URL, téléphone ou numériques, la traduction automatique est désactivée.
+          
+          ## Installation et essai
           1. Télécharger le français et le russe dans Traduire.
           2. Signer et installer l’IPA localement avec iloader ou AltStore Classic, en conservant l’extension clavier.
-          3. Ouvrir TranslateByMaxora et exécuter le test interne en mode avion.
-          4. Ajouter le clavier depuis Réglages > Général > Clavier > Claviers.
-          5. Le sélectionner dans Notes, saisir une courte phrase (au plus 180 caractères) et toucher FR → RU.
-          6. Si une erreur survient, essayer une seconde fois après avoir activé Autoriser l’accès complet dans Réglages > Général > Clavier > Claviers > TranslateByMaxora. Revenir en mode avion pour vérifier la traduction locale. Noter le domaine et le code en cas d’échec ; ne pas supposer que cette permission résout le problème.
-          6 bis. Si cela fonctionne, activer AUTO puis tester une phrase courte. Attendre la traduction avant d’envoyer.
-          7. Tester ensuite dans TikTok. La disponibilité des claviers tiers et du texte contextuel dépend de l’application.
-          8. Le bouton ↶ permet une restauration immédiate en contexte inchangé et désactive AUTO.
-
-          Limites : clavier simple, pas de dictée, d’autocorrection, ni de prédiction. Le retour haptique et les clics système doivent être vérifiés sur l’iPhone dans l’extension.
-          La translittération est une convention latine lisible, non une prononciation phonétique française.
-          Le délai de deux secondes est un déclencheur et non une garantie de durée totale.
-          Une mauvaise traduction reste possible. L’envoi n’est jamais automatique.
-          Si iOS ne donne pas suffisamment de contexte au clavier, le remplacement est annulé ; le texte reste inchangé.
-          Ne pas utiliser cet IPA non signé directement : AltStore doit le signer.
+          3. Vérifier la traduction interne de l’application en mode avion.
+          4. Ajouter le clavier depuis Réglages > Général > Clavier > Claviers. L’accès complet reste facultatif, mais peut être nécessaire au moteur Apple dans l’extension. Il ne modifie pas notre traitement local des textes.
+          5. Ouvrir Notes, sélectionner Maxora, taper une phrase courte, attendre la traduction puis continuer la phrase et attendre de nouveau.
+          6. Tester la frappe, les sons et les vibrations, puis TikTok. La disponibilité des claviers tiers et du texte contextuel dépend de l’application.
+          7. Appuyer à nouveau sur Retour après une traduction déclenchée par Retour : aucun envoi n’est automatique.
+          
+          Limites : pas d’identité visuelle Apple à l’identique, pas de dictée, de prédiction complète, de clavier emoji exhaustif ni d’autocorrection native complète. Le retour sonore et le mode de haute qualité doivent être vérifiés sur l’iPhone. La translittération est une convention latine lisible, non une prononciation phonétique française. Une mauvaise traduction reste possible.
+          Le délai de deux secondes est un déclencheur et non une garantie de durée totale. Si le texte ou le curseur change, ou si iOS ne donne pas suffisamment de contexte au clavier, le remplacement est annulé ; le texte reste inchangé. Le texte source reste uniquement en mémoire locale pendant la composition et est abandonné lorsque le contexte change ou si le clavier est fermé.
+          Ne pas utiliser cet IPA non signé directement : iloader ou AltStore doit le signer.
+          
+          ## Compilation
+          Sur macOS : xcodegen generate, puis xcodebuild -project TranslateByMaxora.xcodeproj -scheme TranslateByMaxora -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO build.
+          Le workflow build.yml teste la translittération et les transitions de brouillon avant de générer un IPA non signé avec l’extension.
           MAXORA_FILE_4
           cat > 'Shared/OfflineTranslator.swift' <<'MAXORA_FILE_6'
           import Foundation
           import Translation
-
+          
           @MainActor
           enum OfflineTranslator {
               struct Result {
                   let cyrillic: String
                   let latin: String
               }
-
-              static func translate(_ text: String, preferLowLatency: Bool = false) async throws -> Result {
-                  // This initializer cannot download missing language packs.
-                  // Apple's Translation framework runs on device.
+          
+              static func translate(_ text: String) async throws -> Result {
+                  // Use only the installed-language initializer; no network client or remote fallback.
                   let source = Locale.Language(identifier: "fr")
                   let target = Locale.Language(identifier: "ru")
-                  let session: TranslationSession
-                  if #available(iOS 26.4, *), preferLowLatency {
-                      session = TranslationSession(installedSource: source, target: target, preferredStrategy: .lowLatency)
+                  let output: String
+                  if #available(iOS 26.4, *) {
+                      do {
+                          // Apple Intelligence's higher-quality on-device model when available.
+                          // The system can select a compatible on-device model for unsupported languages.
+                          let session = TranslationSession(installedSource: source, target: target, preferredStrategy: .highFidelity)
+                          let response = try await session.translate(text)
+                          output = response.targetText
+                      } catch {
+                          // Preserve the known-working local engine, but do not retry cancelled work.
+                          try Task.checkCancellation()
+                          let session = TranslationSession(installedSource: source, target: target, preferredStrategy: .lowLatency)
+                          let response = try await session.translate(text)
+                          output = response.targetText
+                      }
                   } else {
-                      session = TranslationSession(installedSource: source, target: target)
+                      let session = TranslationSession(installedSource: source, target: target)
+                      let response = try await session.translate(text)
+                      output = response.targetText
                   }
-                  let response = try await session.translate(text)
-                  return Result(
-                      cyrillic: response.targetText,
-                      latin: Transliteration.latin(response.targetText)
-                  )
+                  return Result(cyrillic: output, latin: Transliteration.latin(output))
               }
           }
           MAXORA_FILE_6
@@ -780,6 +964,66 @@ jobs:
               }
           }
           MAXORA_FILE_7
+          cat > 'Shared/TranslationDraft.swift' <<'MAXORA_FILE_8'
+          import Foundation
+          
+          // Only held in extension memory. No persistence or network access.
+          struct TranslationDraft {
+              private(set) var french = ""
+              private(set) var visible = ""
+              private(set) var rawTail = ""
+              private(set) var translated = false
+              private(set) var dirty = false
+          
+              mutating func clear() { self = TranslationDraft() }
+          
+              mutating func append(_ text: String) {
+                  french += text
+                  visible += text
+                  rawTail += text
+                  if !translated || text.contains(where: { !$0.isWhitespace }) { dirty = true }
+                  if french.count > 240 || visible.count > 320 { clear() }
+              }
+          
+              // Only delete French characters we can prove were typed after the last result.
+              // Once a translated character is edited, stop tracking the entire draft.
+              mutating func eraseRawCharacter() {
+                  guard !rawTail.isEmpty, french.hasSuffix(rawTail), visible.hasSuffix(rawTail) else {
+                      clear()
+                      return
+                  }
+                  rawTail.removeLast()
+                  french.removeLast()
+                  visible.removeLast()
+                  dirty = !translated || rawTail.contains(where: { !$0.isWhitespace })
+                  if visible.isEmpty { clear() }
+              }
+          
+              var canTranslate: Bool {
+                  french.count >= 2 && !visible.isEmpty &&
+                  french.rangeOfCharacter(from: .letters) != nil
+              }
+          
+              mutating func requestAgain() { if canTranslate { dirty = true } }
+          
+              mutating func accept(_ result: String) {
+                  visible = result
+                  rawTail = ""
+                  translated = true
+                  dirty = false
+                  if visible.count > 320 { clear() }
+              }
+          
+              var canRestore: Bool { translated && french != visible && !visible.isEmpty }
+          
+              mutating func restored() {
+                  visible = french
+                  rawTail = french
+                  translated = false
+                  dirty = false
+              }
+          }
+          MAXORA_FILE_8
           cat > 'Tests/main.swift' <<'MAXORA_FILE_9'
           import Foundation
 
@@ -798,6 +1042,40 @@ jobs:
               }
           }
           print("All \(tests.count) transliteration tests passed.")
+
+          func check(_ condition: @autoclosure () -> Bool, _ message: String) {
+              guard condition() else { fatalError(message) }
+          }
+
+          var draft = TranslationDraft()
+          draft.append("Je te souhaite")
+          check(draft.canTranslate && draft.dirty, "Fresh input should be eligible")
+          draft.accept("Ya zhelayu tebe")
+          check(draft.french == "Je te souhaite", "Keep French context after pause")
+          check(draft.visible == "Ya zhelayu tebe" && !draft.dirty, "Track the exact visible translation")
+          draft.append(" ")
+          check(!draft.dirty, "Spaces alone should not trigger another translation")
+          draft.append("une bonne année")
+          check(draft.french == "Je te souhaite une bonne année", "Re-translate the whole original phrase")
+          check(draft.visible == "Ya zhelayu tebe une bonne année", "Track the mixed visible suffix")
+          check(draft.dirty, "New French must trigger translation")
+          draft.eraseRawCharacter()
+          check(draft.french == "Je te souhaite une bonne anné", "Deletion affects new source only")
+          draft.append("e")
+          draft.accept("Zhelayu tebe schastlivogo Novogo goda")
+          check(draft.canRestore, "Restore French from final translation")
+          draft.restored()
+          check(draft.visible == "Je te souhaite une bonne année" && !draft.dirty, "Restoration must not start another translation")
+          draft.append(" !")
+          check(draft.dirty, "Continue writing after restoration")
+          draft.accept("S Novym godom!")
+          draft.eraseRawCharacter()
+          check(draft.french.isEmpty && draft.visible.isEmpty, "Do not reinterpret deletions inside translated text")
+          draft.append(String(repeating: "a", count: 241))
+          check(draft.visible.isEmpty, "Long drafts are discarded safely")
+          draft.append("123 🙂")
+          check(!draft.canTranslate, "Numbers and emoji should not be translated")
+          print("All draft state tests passed.")
           MAXORA_FILE_9
           cat > 'project.yml' <<'MAXORA_FILE_10'
           name: TranslateByMaxora
@@ -807,8 +1085,8 @@ jobs:
           settings:
             base:
               SWIFT_VERSION: "5.0"
-              MARKETING_VERSION: "0.4.0"
-              CURRENT_PROJECT_VERSION: "4"
+              MARKETING_VERSION: "0.5.0"
+              CURRENT_PROJECT_VERSION: "5"
               CODE_SIGNING_ALLOWED: "NO"
               TARGETED_DEVICE_FAMILY: "1"
           targets:
@@ -865,12 +1143,12 @@ jobs:
                 config: Release
           MAXORA_FILE_10
 
-      - name: Tester la translittération
+      - name: Tester la translittération et le brouillon
         shell: bash
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/maxora"
-          xcrun --sdk macosx swiftc Shared/Transliteration.swift Tests/main.swift -o "$RUNNER_TEMP/test-translit"
+          xcrun --sdk macosx swiftc Shared/Transliteration.swift Shared/TranslationDraft.swift Tests/main.swift -o "$RUNNER_TEMP/test-translit"
           "$RUNNER_TEMP/test-translit"
 
       - name: Générer le projet Xcode
