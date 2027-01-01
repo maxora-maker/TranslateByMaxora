@@ -1,4 +1,666 @@
-xcrun --sdk macosx swiftc Shared/Transliteration.swift Tests/main.swift -o "$RUNNER_TEMP/test-translit"
+# TranslateByMaxora 0.1.0 - prototype iOS
+# Ce workflow contient les sources : aucun autre fichier n'est requis.
+name: Compiler TranslateByMaxora
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - name: Vérifier macOS et Xcode
+        run: |
+          sw_vers
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Installer XcodeGen
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
+          fi
+          xcodegen --version
+
+      - name: Préparer les sources du prototype
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/maxora"/{App,Keyboard,Shared,Tests,Generated}
+          cd "$RUNNER_TEMP/maxora"
+          cat > 'App/TranslateByMaxoraApp.swift' <<'MAXORA_FILE_1'
+          import SwiftUI
+
+          @main
+          struct TranslateByMaxoraApp: App {
+              var body: some Scene {
+                  WindowGroup { HomeView() }
+              }
+          }
+
+          struct HomeView: View {
+              @State private var input = "Salut mon frère, comment tu vas ?"
+              @State private var result: OfflineTranslator.Result?
+              @State private var error: String?
+              @State private var busy = false
+
+              var body: some View {
+                  NavigationStack {
+                      ScrollView {
+                          VStack(alignment: .leading, spacing: 20) {
+                              Text("FR → RU")
+                                  .font(.system(size: 42, weight: .heavy, design: .rounded))
+                                  .foregroundStyle(.teal)
+                              Text("Clavier russe en alphabet latin")
+                                  .font(.title2.bold())
+                              Text("Prototype • Traduction Apple sur l’appareil")
+                                  .foregroundStyle(.secondary)
+
+                              GroupBox("Test hors ligne") {
+                                  VStack(alignment: .leading, spacing: 12) {
+                                      TextField("Texte français", text: $input, axis: .vertical)
+                                          .textFieldStyle(.roundedBorder)
+                                          .lineLimit(2...5)
+                                      Button {
+                                          let original = input
+                                          busy = true
+                                          result = nil
+                                          error = nil
+                                          Task { @MainActor in
+                                              defer { busy = false }
+                                              do {
+                                                  result = try await OfflineTranslator.translate(original)
+                                              } catch {
+                                                  self.error = error.localizedDescription
+                                              }
+                                          }
+                                      } label: {
+                                          HStack {
+                                              if busy { ProgressView() }
+                                              Text(busy ? "Traduction…" : "Tester la traduction")
+                                          }.frame(maxWidth: .infinity)
+                                      }
+                                      .buttonStyle(.borderedProminent)
+                                      .tint(.teal)
+                                      .disabled(busy || input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                                      if let result {
+                                          Text(result.latin)
+                                              .font(.title3.bold())
+                                              .textSelection(.enabled)
+                                          Text(result.cyrillic)
+                                              .font(.subheadline)
+                                              .foregroundStyle(.secondary)
+                                          Text("Test réussi dans l’application.")
+                                              .foregroundStyle(.green)
+                                      }
+                                      if let error {
+                                          Text("Erreur : " + error).foregroundStyle(.red)
+                                          Text("Vérifie que le français et le russe sont téléchargés dans l’application Traduire.")
+                                              .font(.footnote)
+                                      }
+                                  }
+                              }
+
+                              GroupBox("Activer le clavier") {
+                                  VStack(alignment: .leading, spacing: 8) {
+                                      Text("1. Réglages → Général → Clavier → Claviers.")
+                                      Text("2. Ajouter un clavier → TranslateByMaxora.")
+                                      Text("3. Ouvre Notes, puis sélectionne le clavier avec le globe.")
+                                      Text("4. Commence en mode manuel. Si le test est réussi, active AUTO.")
+                                      Text("Aucun accès complet ni compte de traduction requis par ce prototype.")
+                                          .font(.footnote)
+                                          .foregroundStyle(.secondary)
+                                  }
+                                  .frame(maxWidth: .infinity, alignment: .leading)
+                              }
+                              GroupBox("Essai avant TikTok") {
+                                  Text("En mode avion, saisis une courte phrase en français dans Notes. Appuie sur RU ou active AUTO et attends deux secondes. Le texte doit être remplacé, sans être envoyé. Le bouton ↶ restaure la phrase si le contexte n’a pas changé.")
+                                      .frame(maxWidth: .infinity, alignment: .leading)
+                              }
+                          }
+                          .padding()
+                      }
+                      .navigationTitle("TranslateByMaxora")
+                      .navigationBarTitleDisplayMode(.inline)
+                  }
+              }
+          }
+          MAXORA_FILE_1
+          cat > 'Keyboard/KeyboardViewController.swift' <<'MAXORA_FILE_3'
+          import UIKit
+
+          @MainActor
+          final class KeyboardViewController: UIInputViewController {
+              private struct Cursor {
+                  let id: UUID
+                  let before: String?
+                  let after: String?
+                  let selection: String?
+
+                  init(_ proxy: UITextDocumentProxy) {
+                      id = proxy.documentIdentifier
+                      before = proxy.documentContextBeforeInput
+                      after = proxy.documentContextAfterInput
+                      selection = proxy.selectedText
+                  }
+
+                  func matches(_ proxy: UITextDocumentProxy) -> Bool {
+                      id == proxy.documentIdentifier &&
+                      before == proxy.documentContextBeforeInput &&
+                      after == proxy.documentContextAfterInput &&
+                      selection == proxy.selectedText
+                  }
+              }
+
+              private struct Undo {
+                  let original: String
+                  let replacement: String
+                  let cursor: Cursor
+              }
+
+              private var auto = false
+              private var caps = false
+              private var alternate = false
+              private var buffer = ""
+              private var savedCursor: Cursor?
+              private var undo: Undo?
+              private var task: Task<Void, Never>?
+              private var version = 0
+              private var busy = false
+              private let status = UILabel()
+              private let container = UIStackView()
+              private var autoKey: UIButton?
+              private var translateKey: UIButton?
+              private var undoKey: UIButton?
+
+              override func viewDidLoad() {
+                  super.viewDidLoad()
+                  view.backgroundColor = .systemGroupedBackground
+                  let height = view.heightAnchor.constraint(equalToConstant: 294)
+                  height.priority = UILayoutPriority(999)
+                  height.isActive = true
+                  container.axis = .vertical
+                  container.spacing = 5
+                  container.translatesAutoresizingMaskIntoConstraints = false
+                  view.addSubview(container)
+                  NSLayoutConstraint.activate([
+                      container.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 5),
+                      container.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -5),
+                      container.topAnchor.constraint(equalTo: view.topAnchor, constant: 5),
+                      container.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -5)
+                  ])
+                  status.font = .systemFont(ofSize: 11, weight: .medium)
+                  status.textColor = .secondaryLabel
+                  status.textAlignment = .center
+                  status.lineBreakMode = .byTruncatingTail
+                  status.text = "Mode manuel · saisis une phrase, puis RU"
+                  status.heightAnchor.constraint(equalToConstant: 19).isActive = true
+                  buildKeys()
+              }
+
+              override func viewWillDisappear(_ animated: Bool) {
+                  super.viewWillDisappear(animated)
+                  cancelPending()
+                  buffer = ""
+                  savedCursor = nil
+                  undo = nil
+                  updateButtons()
+              }
+
+              // Only track text inserted through this keyboard. The proxy may expose only
+              // a limited suffix; if it is missing, never delete or replace anything.
+              private func syncBuffer() {
+                  if let savedCursor, !savedCursor.matches(textDocumentProxy) {
+                      buffer = ""
+                      self.savedCursor = nil
+                  }
+                  if let undo, !undo.cursor.matches(textDocumentProxy) {
+                      self.undo = nil
+                  }
+              }
+
+              private func cancelPending() {
+                  version += 1
+                  task?.cancel()
+                  task = nil
+                  busy = false
+                  updateButtons()
+              }
+
+              private func button(_ title: String, tint: Bool = false,
+                                  _ onPress: @escaping () -> Void) -> UIButton {
+                  let b = UIButton(type: .system)
+                  var config = UIButton.Configuration.filled()
+                  config.title = title
+                  config.baseBackgroundColor = tint ? .systemTeal : .secondarySystemGroupedBackground
+                  config.baseForegroundColor = tint ? .white : .label
+                  config.cornerStyle = .medium
+                  config.contentInsets = NSDirectionalEdgeInsets(top: 2, leading: 0, bottom: 2, trailing: 0)
+                  config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+                      var attributes = incoming
+                      attributes.font = .systemFont(ofSize: title.count > 2 ? 12 : 17, weight: .semibold)
+                      return attributes
+                  }
+                  b.configuration = config
+                  b.addAction(UIAction { _ in onPress() }, for: .touchUpInside)
+                  return b
+              }
+
+              private func row(_ buttons: [UIButton]) -> UIStackView {
+                  let s = UIStackView(arrangedSubviews: buttons)
+                  s.axis = .horizontal
+                  s.spacing = 4
+                  s.distribution = .fillEqually
+                  return s
+              }
+
+              private func buildKeys() {
+                  for old in container.arrangedSubviews {
+                      container.removeArrangedSubview(old)
+                      old.removeFromSuperview()
+                  }
+                  container.addArrangedSubview(status)
+
+                  let mode = button(auto ? "AUTO ✓" : "AUTO", tint: auto) { [weak self] in
+                      self?.toggleAuto()
+                  }
+                  autoKey = mode
+                  let translate = button("FR → RU", tint: true) { [weak self] in
+                      self?.requestTranslation(delay: false)
+                  }
+                  translateKey = translate
+                  let restore = button("↶", tint: false) { [weak self] in self?.restoreOriginal() }
+                  restore.accessibilityLabel = "Restaurer le texte français"
+                  undoKey = restore
+                  let top = row([mode, translate, restore])
+                  container.addArrangedSubview(top)
+                  top.heightAnchor.constraint(equalToConstant: 34).isActive = true
+
+                  let lines = alternate
+                      ? ["1234567890", "éèêëàâîïôù", "çœü-!?.,'"]
+                      : ["azertyuiop", "qsdfghjklm", "wxcvbn!?."]
+                  var previousRow: UIStackView?
+                  for line in lines {
+                      let keys = line.map { character -> UIButton in
+                          let value = caps ? String(character).uppercased() : String(character)
+                          return button(value) { [weak self] in
+                              self?.type(value)
+                          }
+                      }
+                      let keyRow = row(keys)
+                      container.addArrangedSubview(keyRow)
+                      if let previousRow {
+                          keyRow.heightAnchor.constraint(equalTo: previousRow.heightAnchor).isActive = true
+                      }
+                      previousRow = keyRow
+                  }
+
+                  let globe = button("🌐") { [weak self] in self?.advanceToNextInputMode() }
+                  globe.accessibilityLabel = "Changer de clavier"
+                  let shift = button(caps ? "⇧ ✓" : "⇧") { [weak self] in
+                      guard let self else { return }
+                      self.caps.toggle()
+                      self.buildKeys()
+                  }
+                  let symbols = button(alternate ? "ABC" : "123") { [weak self] in
+                      guard let self else { return }
+                      self.alternate.toggle()
+                      self.buildKeys()
+                  }
+                  let space = button("espace") { [weak self] in self?.type(" ") }
+                  let delete = button("⌫") { [weak self] in self?.erase() }
+                  delete.accessibilityLabel = "Effacer"
+                  let enter = button("↵") { [weak self] in self?.newLine() }
+                  enter.accessibilityLabel = "Retour"
+                  let bottom = UIStackView(arrangedSubviews: [globe, shift, symbols, space, delete, enter])
+                  bottom.axis = .horizontal
+                  bottom.spacing = 4
+                  bottom.distribution = .fill
+                  space.widthAnchor.constraint(equalTo: bottom.widthAnchor, multiplier: 0.30).isActive = true
+                  for key in [shift, symbols, delete, enter] {
+                      key.widthAnchor.constraint(equalTo: globe.widthAnchor).isActive = true
+                  }
+                  container.addArrangedSubview(bottom)
+                  bottom.heightAnchor.constraint(equalToConstant: 43).isActive = true
+                  updateButtons()
+              }
+
+              private func updateButtons() {
+                  translateKey?.isEnabled = !buffer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !busy
+                  undoKey?.isEnabled = undo != nil && !busy
+                  if let b = autoKey {
+                      b.configuration?.title = auto ? "AUTO ✓" : "AUTO"
+                      b.configuration?.baseBackgroundColor = auto ? .systemTeal : .secondarySystemGroupedBackground
+                      b.configuration?.baseForegroundColor = auto ? .white : .label
+                  }
+              }
+
+              private func toggleAuto() {
+                  cancelPending()
+                  auto.toggle()
+                  status.text = auto ? "Auto · 2 secondes après la frappe" : "Mode manuel · touche FR → RU"
+                  updateButtons()
+                  if auto { requestTranslation(delay: true) }
+              }
+
+              private func type(_ value: String) {
+                  cancelPending()
+                  syncBuffer()
+                  let proxy = textDocumentProxy
+                  if let selected = proxy.selectedText, !selected.isEmpty { buffer = "" }
+                  undo = nil
+                  proxy.insertText(value)
+                  buffer += value
+                  // Capped to prevent touching text whose beginning might be inaccessible.
+                  if buffer.count > 180 { buffer = "" }
+                  savedCursor = Cursor(proxy)
+                  if caps {
+                      caps = false
+                      buildKeys()
+                  }
+                  status.text = auto ? "Auto · 2 secondes après la frappe" : "Mode manuel · touche FR → RU"
+                  updateButtons()
+                  if auto { requestTranslation(delay: true) }
+              }
+
+              private func erase() {
+                  cancelPending()
+                  syncBuffer()
+                  let proxy = textDocumentProxy
+                  if let selected = proxy.selectedText, !selected.isEmpty {
+                      buffer = ""
+                  } else if let before = proxy.documentContextBeforeInput,
+                            !buffer.isEmpty, before.hasSuffix(buffer) {
+                      buffer.removeLast()
+                  } else {
+                      buffer = ""
+                  }
+                  proxy.deleteBackward()
+                  savedCursor = Cursor(proxy)
+                  undo = nil
+                  updateButtons()
+                  if auto { requestTranslation(delay: true) }
+              }
+
+              private func newLine() {
+                  // A return key might send text in some apps. Never invoke it automatically.
+                  cancelPending()
+                  buffer = ""
+                  savedCursor = nil
+                  undo = nil
+                  textDocumentProxy.insertText("\n")
+                  updateButtons()
+              }
+
+              private func requestTranslation(delay: Bool) {
+                  cancelPending()
+                  syncBuffer()
+                  let original = buffer
+                  guard original.count >= 2,
+                        original.count <= 180,
+                        original.rangeOfCharacter(from: .letters) != nil,
+                        let before = textDocumentProxy.documentContextBeforeInput,
+                        before.hasSuffix(original),
+                        textDocumentProxy.selectedText?.isEmpty ?? true else {
+                      if !delay { status.text = "Saisis une nouvelle phrase courte ici." }
+                      return
+                  }
+                  let snapshot = Cursor(textDocumentProxy)
+                  let token = version
+                  task = Task { @MainActor [weak self] in
+                      guard let self else { return }
+                      do {
+                          if delay { try await Task.sleep(nanoseconds: 2_000_000_000) }
+                          guard !Task.isCancelled, self.version == token,
+                                snapshot.matches(self.textDocumentProxy), self.buffer == original else { return }
+                          self.busy = true
+                          self.status.text = "Traduction locale…"
+                          self.updateButtons()
+                          let result = try await OfflineTranslator.translate(original)
+                          try Task.checkCancellation()
+                          guard self.version == token,
+                                snapshot.matches(self.textDocumentProxy),
+                                self.buffer == original,
+                                let before = self.textDocumentProxy.documentContextBeforeInput,
+                                before.hasSuffix(original) else {
+                              if self.version == token {
+                                  self.status.text = "Texte modifié · aucune traduction insérée."
+                                  self.busy = false
+                                  self.updateButtons()
+                              }
+                              return
+                          }
+                          let trailing = String(original.reversed().prefix(while: { $0 == " " }).reversed())
+                          let replacement = result.latin.trimmingCharacters(in: .whitespacesAndNewlines) + trailing
+                          guard !replacement.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                              self.busy = false
+                              self.status.text = "Pas de résultat · texte conservé."
+                              self.updateButtons()
+                              return
+                          }
+                          // Compare exact context immediately before modifying.
+                          let proxy = self.textDocumentProxy
+                          for _ in original { proxy.deleteBackward() }
+                          proxy.insertText(replacement)
+                          self.buffer = ""
+                          self.savedCursor = nil
+                          self.undo = Undo(original: original, replacement: replacement, cursor: Cursor(proxy))
+                          self.busy = false
+                          self.status.text = "Russe latin · ↶ pour restaurer"
+                          self.updateButtons()
+                      } catch {
+                          guard !Task.isCancelled, self.version == token else { return }
+                          self.busy = false
+                          self.status.text = "Erreur de traduction · texte conservé"
+                          self.updateButtons()
+                      }
+                  }
+              }
+
+              private func restoreOriginal() {
+                  cancelPending()
+                  guard let undo,
+                        undo.cursor.matches(textDocumentProxy),
+                        let before = textDocumentProxy.documentContextBeforeInput,
+                        before.hasSuffix(undo.replacement),
+                        textDocumentProxy.selectedText?.isEmpty ?? true else {
+                      self.undo = nil
+                      status.text = "Contexte changé · restauration annulée."
+                      updateButtons()
+                      return
+                  }
+                  let proxy = textDocumentProxy
+                  for _ in undo.replacement { proxy.deleteBackward() }
+                  proxy.insertText(undo.original)
+                  buffer = undo.original
+                  savedCursor = Cursor(proxy)
+                  self.undo = nil
+                  auto = false
+                  status.text = "Texte français restauré · auto en pause"
+                  updateButtons()
+              }
+          }
+          MAXORA_FILE_3
+          cat > 'README.md' <<'MAXORA_FILE_4'
+          # TranslateByMaxora — 0.1.0
+
+          Prototype iPhone / iOS 26.0+. Français → russe → translittération latine.
+          Le moteur Translation d’Apple fonctionne sur l’appareil avec les langues installées.
+          Il n’est pas encore confirmé que ce moteur fonctionne dans le processus d’extension clavier.
+          Le clavier ne demande pas l’accès complet et ne communique pas avec un serveur.
+
+          ## Compilation
+          Sur macOS : xcodegen generate, puis xcodebuild -project TranslateByMaxora.xcodeproj -scheme TranslateByMaxora -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO build.
+          Le fichier build.yml fourni génère et compile automatiquement ce projet sur GitHub Actions, teste la translittération et fabrique un IPA non signé avec l’extension embarquée.
+
+          ## Essai sur l’iPhone
+          1. Télécharger le français et le russe dans Traduire.
+          2. Signer et installer l’IPA localement avec AltStore Classic, en conservant l’extension clavier.
+          3. Ouvrir TranslateByMaxora et exécuter le test interne en mode avion.
+          4. Ajouter le clavier depuis Réglages > Général > Clavier > Claviers.
+          5. Le sélectionner dans Notes, saisir une courte phrase (au plus 180 caractères) et toucher FR → RU.
+          6. Si cela fonctionne, activer AUTO puis tester une phrase courte. Attendre la traduction avant d’envoyer.
+          7. Tester ensuite dans TikTok. La disponibilité des claviers tiers et du texte contextuel dépend de l’application.
+          8. Le bouton ↶ permet une restauration immédiate en contexte inchangé et désactive AUTO.
+
+          Limites : clavier simple, pas de dictée, d’autocorrection, de prédiction, ni de répétition lors d’un appui long.
+          La translittération est une convention latine lisible, non une prononciation phonétique française.
+          Le délai de deux secondes est un déclencheur et non une garantie de durée totale.
+          Une mauvaise traduction reste possible. L’envoi n’est jamais automatique.
+          Si iOS ne donne pas suffisamment de contexte au clavier, le remplacement est annulé ; le texte reste inchangé.
+          Ne pas utiliser cet IPA non signé directement : AltStore doit le signer.
+          MAXORA_FILE_4
+          cat > 'Shared/OfflineTranslator.swift' <<'MAXORA_FILE_6'
+          import Foundation
+          import Translation
+
+          @MainActor
+          enum OfflineTranslator {
+              struct Result {
+                  let cyrillic: String
+                  let latin: String
+              }
+
+              static func translate(_ text: String) async throws -> Result {
+                  // This initializer cannot download missing language packs.
+                  // Apple's Translation framework runs on device.
+                  let session = TranslationSession(
+                      installedSource: Locale.Language(identifier: "fr"),
+                      target: Locale.Language(identifier: "ru")
+                  )
+                  let response = try await session.translate(text)
+                  return Result(
+                      cyrillic: response.targetText,
+                      latin: Transliteration.latin(response.targetText)
+                  )
+              }
+          }
+          MAXORA_FILE_6
+          cat > 'Shared/Transliteration.swift' <<'MAXORA_FILE_7'
+          import Foundation
+
+          enum Transliteration {
+              private static let table: [Character: String] = [
+                  "а":"a", "б":"b", "в":"v", "г":"g", "д":"d", "е":"e",
+                  "ё":"yo", "ж":"zh", "з":"z", "и":"i", "й":"y", "к":"k",
+                  "л":"l", "м":"m", "н":"n", "о":"o", "п":"p", "р":"r",
+                  "с":"s", "т":"t", "у":"u", "ф":"f", "х":"kh", "ц":"ts",
+                  "ч":"ch", "ш":"sh", "щ":"shch", "ъ":"", "ы":"y", "ь":"",
+                  "э":"e", "ю":"yu", "я":"ya",
+                  "і":"i", "ї":"yi", "є":"ye", "ґ":"g", "ў":"u"
+              ]
+
+              static func latin(_ input: String) -> String {
+                  input.precomposedStringWithCanonicalMapping.reduce(into: "") { output, char in
+                      let lower = String(char).lowercased()
+                      guard lower.count == 1, let first = lower.first, let latin = table[first] else {
+                          output.append(char)
+                          return
+                      }
+                      if char.isUppercase {
+                          output += latin.prefix(1).uppercased() + String(latin.dropFirst())
+                      } else {
+                          output += latin
+                      }
+                  }
+              }
+          }
+          MAXORA_FILE_7
+          cat > 'Tests/main.swift' <<'MAXORA_FILE_9'
+          import Foundation
+
+          let tests = [
+              ("Привет, брат!", "Privet, brat!"),
+              ("Как дела?", "Kak dela?"),
+              ("Я люблю тебя.", "Ya lyublyu tebya."),
+              ("С Новым годом!", "S Novym godom!"),
+              ("Ёж, щука, чай, объём, семья.", "Yozh, shchuka, chay, obyom, semya."),
+              ("Maxou 123 😎", "Maxou 123 😎")
+          ]
+          for (input, expected) in tests {
+              let actual = Transliteration.latin(input)
+              guard actual == expected else {
+                  fatalError("Transliteration failed: \(input) → \(actual); expected \(expected)")
+              }
+          }
+          print("All \(tests.count) transliteration tests passed.")
+          MAXORA_FILE_9
+          cat > 'project.yml' <<'MAXORA_FILE_10'
+          name: TranslateByMaxora
+          options:
+            deploymentTarget:
+              iOS: "26.0"
+          settings:
+            base:
+              SWIFT_VERSION: "5.0"
+              MARKETING_VERSION: "0.1.0"
+              CURRENT_PROJECT_VERSION: "1"
+              CODE_SIGNING_ALLOWED: "NO"
+              TARGETED_DEVICE_FAMILY: "1"
+          targets:
+            TranslateByMaxora:
+              type: application
+              platform: iOS
+              sources:
+                - App
+                - Shared
+              settings:
+                base:
+                  PRODUCT_BUNDLE_IDENTIFIER: com.maxora.translatebymaxora
+              info:
+                path: Generated/App-Info.plist
+                properties:
+                  CFBundleDisplayName: TranslateByMaxora
+                  UILaunchScreen: {}
+                  UISupportedInterfaceOrientations:
+                    - UIInterfaceOrientationPortrait
+              dependencies:
+                - target: MaxoraKeyboard
+                  embed: true
+            MaxoraKeyboard:
+              type: app-extension
+              platform: iOS
+              sources:
+                - Keyboard
+                - Shared
+              settings:
+                base:
+                  PRODUCT_BUNDLE_IDENTIFIER: com.maxora.translatebymaxora.keyboard
+                  APPLICATION_EXTENSION_API_ONLY: "YES"
+                  SKIP_INSTALL: "YES"
+              info:
+                path: Generated/Keyboard-Info.plist
+                properties:
+                  CFBundleDisplayName: TranslateByMaxora
+                  NSExtension:
+                    NSExtensionPointIdentifier: com.apple.keyboard-service
+                    NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).KeyboardViewController
+                    NSExtensionAttributes:
+                      IsASCIICapable: true
+                      PrefersRightToLeft: false
+                      PrimaryLanguage: fr-FR
+                      RequestsOpenAccess: false
+          schemes:
+            TranslateByMaxora:
+              build:
+                targets:
+                  TranslateByMaxora: all
+              run:
+                config: Debug
+              archive:
+                config: Release
+          MAXORA_FILE_10
+
+      - name: Tester la translittération
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/maxora"
+          xcrun --sdk macosx swiftc Shared/Transliteration.swift Tests/main.swift -o "$RUNNER_TEMP/test-translit"
           "$RUNNER_TEMP/test-translit"
 
       - name: Générer le projet Xcode
