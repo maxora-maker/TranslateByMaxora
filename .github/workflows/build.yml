@@ -1,4 +1,4 @@
-# TranslateByMaxora 0.6.0 - frappe réactive et prédictions locales
+# TranslateByMaxora 0.6.1 - démarrage fiable du clavier et prédictions locales
 # Ce workflow contient les sources : aucun autre fichier n'est requis.
 name: Compiler TranslateByMaxora
 
@@ -61,7 +61,7 @@ jobs:
                                   .foregroundStyle(.teal)
                               Text("Clavier russe en alphabet latin")
                                   .font(.title2.bold())
-                              Text("Version 0.6 • Frappe précise et prédictions locales")
+                              Text("Version 0.6.1 • Frappe et prédictions locales")
                                   .foregroundStyle(.secondary)
 
                               GroupBox("Test hors ligne") {
@@ -142,58 +142,6 @@ jobs:
               var enableInputClicksWhenVisible: Bool { true }
           }
           
-          // Separate touch tracking for character keys: the full tile is tappable, and a
-          // horizontal slide within the same row can select the neighbouring character.
-          @MainActor
-          private final class MaxoraTypingKey: UIButton {
-              var baseValue = ""
-              var value = ""
-              var onBegin: ((MaxoraTypingKey, UITouch) -> Void)?
-              var onMove: ((MaxoraTypingKey, UITouch) -> Void)?
-              var onEnd: ((MaxoraTypingKey, UITouch?) -> Void)?
-              var onCancel: ((MaxoraTypingKey) -> Void)?
-              var onAccessiblePress: ((MaxoraTypingKey) -> Void)?
-          
-              func display(_ text: String) {
-                  value = text
-                  configuration?.title = text
-                  accessibilityIdentifier = text
-                  accessibilityLabel = text
-              }
-          
-              override func beginTracking(_ touch: UITouch, with event: UIEvent?) -> Bool {
-                  guard isEnabled else { return false }
-                  _ = super.beginTracking(touch, with: event)
-                  isHighlighted = true
-                  onBegin?(self, touch)
-                  return true
-              }
-          
-              override func continueTracking(_ touch: UITouch, with event: UIEvent?) -> Bool {
-                  _ = super.continueTracking(touch, with: event)
-                  onMove?(self, touch)
-                  return true
-              }
-          
-              override func endTracking(_ touch: UITouch?, with event: UIEvent?) {
-                  super.endTracking(touch, with: event)
-                  isHighlighted = false
-                  onEnd?(self, touch)
-              }
-          
-              override func cancelTracking(with event: UIEvent?) {
-                  super.cancelTracking(with: event)
-                  isHighlighted = false
-                  onCancel?(self)
-              }
-          
-              override func accessibilityActivate() -> Bool {
-                  guard isEnabled else { return false }
-                  onAccessiblePress?(self)
-                  return true
-              }
-          }
-          
           @MainActor
           final class KeyboardViewController: UIInputViewController {
               private struct Cursor {
@@ -260,11 +208,12 @@ jobs:
               private lazy var spellChecker = UITextChecker()
               private lazy var frenchLanguage = UITextChecker.availableLanguages.first(where: { $0 == "fr_FR" })
                   ?? UITextChecker.availableLanguages.first(where: { $0.hasPrefix("fr") })
-              private var alphabetKeys: [MaxoraTypingKey] = []
+              private var alphabetKeys: [(key: UIButton, base: String)] = []
               private weak var capsKey: UIButton?
               private let keyPreview = UILabel()
-              private weak var previewOwner: MaxoraTypingKey?
-              private weak var previewedKey: MaxoraTypingKey?
+              private weak var previewOwner: UIButton?
+              private var predictionsReady = false
+              private var appearanceTask: Task<Void, Never>?
               private var accentStrip: UIStackView?
               private var accentSelectedIndex: Int?
               private var accentStartX: CGFloat = 0
@@ -297,7 +246,9 @@ jobs:
                   container.isMultipleTouchEnabled = true
                   feedback = UIImpactFeedbackGenerator(style: .light, view: view)
                   feedback?.prepare()
-                  let height = view.heightAnchor.constraint(equalToConstant: predictionsEnabled ? 296 : 264)
+                  // Start with the same stable layout as v0.5. Predictions are attached
+                  // only after the keyboard has appeared inside the host application.
+                  let height = view.heightAnchor.constraint(equalToConstant: 264)
                   height.priority = UILayoutPriority(999)
                   height.isActive = true
                   keyboardHeight = height
@@ -345,13 +296,30 @@ jobs:
           
               override func viewWillAppear(_ animated: Bool) {
                   super.viewWillAppear(animated)
+                  predictionsReady = false
+                  appearanceTask?.cancel()
                   if isNumericField { page = .numbers }
                   if caps != .locked { caps = naturalCaps() ? .once : .off }
                   buildKeys()
               }
           
+              override func viewDidAppear(_ animated: Bool) {
+                  super.viewDidAppear(animated)
+                  appearanceTask?.cancel()
+                  appearanceTask = Task { @MainActor [weak self] in
+                      do { try await Task.sleep(nanoseconds: 300_000_000) } catch { return }
+                      guard let self, self.viewIfLoaded?.window != nil else { return }
+                      self.predictionsReady = true
+                      self.installPredictionStripIfNeeded()
+                      self.updatePredictions()
+                  }
+              }
+          
               override func viewWillDisappear(_ animated: Bool) {
                   super.viewWillDisappear(animated)
+                  appearanceTask?.cancel()
+                  appearanceTask = nil
+                  predictionsReady = false
                   repeatDelete?.cancel()
                   repeatDelete = nil
                   dismissAccent()
@@ -514,18 +482,6 @@ jobs:
                   return s
               }
           
-              private func wideControlRow(_ buttons: [UIButton]) -> UIStackView {
-                  let s = row(buttons)
-                  guard buttons.count > 2 else { return s }
-                  s.distribution = .fill
-                  let letters = Array(buttons.dropFirst().dropLast())
-                  guard let first = letters.first else { return s }
-                  for key in letters.dropFirst() { key.widthAnchor.constraint(equalTo: first.widthAnchor).isActive = true }
-                  buttons.first?.widthAnchor.constraint(equalTo: first.widthAnchor, multiplier: 1.22).isActive = true
-                  buttons.last?.widthAnchor.constraint(equalTo: first.widthAnchor, multiplier: 1.22).isActive = true
-                  return s
-              }
-          
               private func addRows(_ rows: [UIStackView]) {
                   for r in rows { container.addArrangedSubview(r) }
                   if let first = rows.first {
@@ -548,47 +504,48 @@ jobs:
               }
           
               private func letter(_ value: String) -> UIButton {
-                  let key = MaxoraTypingKey(frame: .zero)
-                  key.baseValue = page == .letters ? value.lowercased() : value
+                  // Use the ordinary UIKit system buttons that worked on the device in 0.5.
+                  let key = UIButton(type: .system)
                   styleKey(key, title: value, kind: .text)
-                  key.display(value)
-                  key.onBegin = { [weak self] origin, touch in
-                      guard let self else { return }
-                      if !self.accentOptions.isEmpty { self.dismissAccent() }
+                  key.accessibilityIdentifier = value
+                  key.accessibilityLabel = value
+                  key.addAction(UIAction { [weak self, weak key] _ in
+                      guard let self, let key,
+                            let text = key.accessibilityIdentifier else { return }
+                      self.hideKeyPreview(owner: key)
                       self.tapFeedback()
-                      self.trackKey(origin, touch: touch)
-                  }
-                  key.onMove = { [weak self] origin, touch in self?.trackKey(origin, touch: touch) }
-                  key.onEnd = { [weak self] origin, touch in
-                      guard let self else { return }
-                      self.hideKeyPreview(owner: origin)
-                      guard self.accentOptions.isEmpty, let touch,
-                            let selected = self.keyUnderFinger(origin, touch: touch) else { return }
-                      self.type(selected.value)
-                  }
-                  key.onCancel = { [weak self] origin in self?.hideKeyPreview(owner: origin) }
-                  key.onAccessiblePress = { [weak self] pressed in
-                      self?.tapFeedback()
-                      self?.type(pressed.value)
-                  }
+                      self.type(text)
+                  }, for: .touchUpInside)
+                  key.addAction(UIAction { [weak self, weak key] _ in
+                      guard let self, let key else { return }
+                      if !self.accentOptions.isEmpty { self.dismissAccent() }
+                      self.showKeyPreview(key)
+                  }, for: .touchDown)
+                  key.addAction(UIAction { [weak self, weak key] _ in
+                      guard let key else { return }
+                      self?.hideKeyPreview(owner: key)
+                  }, for: [.touchCancel, .touchUpOutside, .touchDragExit])
                   if !variants(value).isEmpty {
                       key.accessibilityHint = "Appui prolongé : autres caractères."
                       let gesture = UILongPressGestureRecognizer(target: self, action: #selector(accentHeld(_:)))
-                      gesture.minimumPressDuration = 0.33
+                      gesture.minimumPressDuration = 0.36
                       gesture.allowableMovement = 14
                       gesture.cancelsTouchesInView = true
                       key.addGestureRecognizer(gesture)
                   }
-                  if page == .letters { alphabetKeys.append(key) }
+                  if page == .letters { alphabetKeys.append((key: key, base: value.lowercased())) }
                   return key
               }
           
               private func updateCapsKeys() {
                   guard page == .letters, !optionsVisible else { return }
-                  // Update existing controls in place: rebuilding a row can cancel a second finger's tap.
-                  for key in alphabetKeys {
-                      let value = caps == .off ? key.baseValue : key.baseValue.uppercased()
-                      if key.value != value { key.display(value) }
+                  for item in alphabetKeys {
+                      let value = caps == .off ? item.base : item.base.uppercased()
+                      if item.key.accessibilityIdentifier != value {
+                          item.key.accessibilityIdentifier = value
+                          item.key.accessibilityLabel = value
+                          item.key.configuration?.title = value
+                      }
                   }
                   if let key = capsKey {
                       key.configuration?.title = caps == .locked ? "⇪" : "⇧"
@@ -597,43 +554,25 @@ jobs:
                   }
               }
           
-              private func keyUnderFinger(_ origin: MaxoraTypingKey, touch: UITouch) -> MaxoraTypingKey? {
-                  guard let row = origin.superview as? UIStackView else { return nil }
-                  let p = touch.location(in: row)
-                  guard row.bounds.insetBy(dx: -3, dy: -7).contains(p) else { return nil }
-                  for item in row.arrangedSubviews {
-                      guard item.frame.insetBy(dx: 0, dy: -7).contains(p) else { continue }
-                      // Do not turn a slide into an unintended Delete, Return or other command.
-                      return item as? MaxoraTypingKey
-                  }
-                  return origin.frame.insetBy(dx: -3, dy: -7).contains(p) ? origin : nil
-              }
-          
-              private func trackKey(_ origin: MaxoraTypingKey, touch: UITouch) {
-                  guard previewsEnabled, accentOptions.isEmpty,
-                        let selected = keyUnderFinger(origin, touch: touch) else {
-                      hideKeyPreview(owner: origin)
-                      return
-                  }
-                  if previewOwner === origin && previewedKey === selected && !keyPreview.isHidden { return }
-                  previewOwner = origin
-                  previewedKey = selected
-                  let box = selected.convert(selected.bounds, to: view)
+              private func showKeyPreview(_ key: UIButton) {
+                  guard previewsEnabled, accentOptions.isEmpty, let letter = key.accessibilityIdentifier,
+                        view.bounds.width > 70, view.bounds.height > 55 else { return }
+                  previewOwner = key
+                  let box = key.convert(key.bounds, to: view)
                   let width: CGFloat = max(43, min(58, box.width + 10))
                   let height: CGFloat = 48
                   let x = max(3, min(view.bounds.width - width - 3, box.midX - width / 2))
                   let y = box.minY >= height + 3 ? box.minY - height + 2 : min(view.bounds.height - height - 3, box.maxY - 5)
-                  keyPreview.text = selected.value
+                  keyPreview.text = letter
                   keyPreview.frame = CGRect(x: x, y: max(3, y), width: width, height: height)
                   keyPreview.isHidden = false
                   view.bringSubviewToFront(keyPreview)
               }
           
-              private func hideKeyPreview(owner: MaxoraTypingKey? = nil) {
+              private func hideKeyPreview(owner: UIButton? = nil) {
                   if let owner, previewOwner !== owner { return }
                   keyPreview.isHidden = true
                   previewOwner = nil
-                  previewedKey = nil
               }
           
               private func dismissAccent() {
@@ -651,14 +590,15 @@ jobs:
               @objc private func accentHeld(_ sender: UILongPressGestureRecognizer) {
                   switch sender.state {
                   case .began:
-                      guard let key = sender.view as? MaxoraTypingKey else { return }
-                      let choices = variants(key.value)
+                      guard let key = sender.view as? UIButton,
+                            let value = key.accessibilityIdentifier else { return }
+                      let choices = variants(value)
                       guard !choices.isEmpty else { return }
                       cancelPending()
                       cancelPredictions()
                       hideKeyPreview()
                       dismissAccent()
-                      accentOptions = [key.value] + choices
+                      accentOptions = [value] + choices
                       accentStartX = sender.location(in: view).x
                       let buttons = accentOptions.map { value in
                           button(value, kind: .text) { [weak self] in self?.selectAccent(value) }
@@ -825,7 +765,7 @@ jobs:
                   alphabetKeys = []
                   capsKey = nil
                   predictionButtons = []
-                  keyboardHeight?.constant = predictionsEnabled && !isNumericField ? 296 : 264
+                  keyboardHeight?.constant = 264
                   for old in container.arrangedSubviews {
                       container.removeArrangedSubview(old)
                       old.removeFromSuperview()
@@ -882,19 +822,6 @@ jobs:
                       return
                   }
           
-                  if predictionsEnabled && translationAllowed && page == .letters {
-                      let predictions: [UIButton] = (0..<3).map { index in
-                          let key = button(" ", kind: .control) { [weak self] in self?.selectPrediction(index) }
-                          key.accessibilityLabel = "Suggestion"
-                          key.isEnabled = false
-                          return key
-                      }
-                      predictionButtons = predictions
-                      let suggestionRow = row(predictions)
-                      suggestionRow.heightAnchor.constraint(equalToConstant: 34).isActive = true
-                      container.addArrangedSubview(suggestionRow)
-                  }
-          
                   let lines: [[String]]
                   switch page {
                   case .letters: lines = ["azertyuiop", "qsdfghjklm", "wxcvbn,."].map { $0.map(String.init) }
@@ -935,7 +862,7 @@ jobs:
                           keys.insert(shiftKey, at: 0)
                           keys.append(deleteButton())
                       }
-                      rows.append(index == 2 ? wideControlRow(keys) : row(keys))
+                      rows.append(row(keys))
                   }
           
                   var bottomKeys: [UIButton] = []
@@ -989,7 +916,24 @@ jobs:
                   rows.append(bottom)
                   addRows(rows)
                   updateSpace()
-                  updatePredictions()
+                  installPredictionStripIfNeeded()
+                  if predictionsReady { updatePredictions() }
+              }
+          
+              private func installPredictionStripIfNeeded() {
+                  guard predictionsReady, predictionsEnabled, translationAllowed,
+                        page == .letters, !optionsVisible, predictionButtons.isEmpty else { return }
+                  let predictions: [UIButton] = (0..<3).map { index in
+                      let key = button(" ", kind: .control) { [weak self] in self?.selectPrediction(index) }
+                      key.accessibilityLabel = "Suggestion"
+                      key.isEnabled = false
+                      return key
+                  }
+                  predictionButtons = predictions
+                  let strip = row(predictions)
+                  container.insertArrangedSubview(strip, at: 0)
+                  strip.heightAnchor.constraint(equalToConstant: 34).isActive = true
+                  keyboardHeight?.constant = 296
               }
           
               private func returnTitle() -> String {
@@ -1031,7 +975,7 @@ jobs:
               // until the user briefly pauses, so it never runs for every rapid keystroke.
               private func updatePredictions() {
                   cancelPredictions(disable: false)
-                  guard predictionsEnabled, translationAllowed,
+                  guard predictionsReady, predictionsEnabled, translationAllowed,
                         page == .letters, !optionsVisible, accentOptions.isEmpty,
                         !predictionButtons.isEmpty else { renderPredictions([]); return }
                   let source = draft.french
@@ -1170,6 +1114,12 @@ jobs:
                   rememberCursor()
                   lastShiftTap = 0
                   refreshCaps()
+                  // Some host apps have unusual view lifecycle callbacks. Activate
+                  // predictions on the first successful keystroke as a fallback.
+                  if !predictionsReady, view.window != nil {
+                      predictionsReady = true
+                      installPredictionStripIfNeeded()
+                  }
                   updatePredictions()
                   requestTranslation(delay: true, prepared: true)
               }
@@ -1295,13 +1245,13 @@ jobs:
           }
           MAXORA_FILE_3
           cat > 'README.md' <<'MAXORA_FILE_4'
-          # TranslateByMaxora — 0.6.0
+          # TranslateByMaxora — 0.6.1
           
           Prototype iPhone / iOS 26.0+. Français → russe → translittération latine.
-          La traduction de la version 0.5 a été validée par l’utilisateur dans son clavier. Le moteur OfflineTranslator et la logique de brouillon restent inchangés.
+          La traduction de la version 0.5 a été validée par l’utilisateur. La version 0.6 a compilé mais l’extension revenait immédiatement au clavier Apple sur l’iPhone. La 0.6.1 revient aux contrôles standard et diffère la mise en place des prédictions ; la cause exacte reste à confirmer sur l’appareil. Le moteur OfflineTranslator et la logique de brouillon restent inchangés.
           
           ## Nouveautés de la frappe
-          - Les touches occupent toute leur cellule tactile ; l’espace visible entre les touches n’est plus une zone morte. L’utilisateur peut glisser légèrement vers une lettre voisine avant de relâcher. Les touches de commande ne sont pas déclenchées par ce glissement.
+          - Retour aux boutons UIKit standard de la version 0.5 pour la stabilité lors de l’ouverture. Les zones tactiles couvrent toute leur cellule, mais la sélection de lettres voisines par glissement est temporairement retirée. Les prédictions sont ajoutées après l’apparition du clavier ou la première frappe, afin de ne pas charger le démarrage.
           - Les majuscules mettent à jour les touches existantes au lieu de reconstruire les rangées. Moins de requêtes redondantes au proxy du champ de texte. Effacement continu accéléré et aperçus de caractères pendant l’appui.
           - Les accents s’affichent dans un panneau flottant temporaire : maintenir la lettre, glisser vers un choix puis relâcher ou toucher l’accent.
           - La barre supérieure à trois suggestions propose des mots suivants et des complétions en français (lexique contextuel embarqué et UITextChecker local). Les complétions du dictionnaire sont différées pendant une courte pause. Le moteur prédictif privé d’Apple n’est pas reproduit. Aucune collecte ni apprentissage persistant de ce qui est saisi.
@@ -1681,8 +1631,8 @@ jobs:
           settings:
             base:
               SWIFT_VERSION: "5.0"
-              MARKETING_VERSION: "0.6.0"
-              CURRENT_PROJECT_VERSION: "6"
+              MARKETING_VERSION: "0.6.1"
+              CURRENT_PROJECT_VERSION: "7"
               CODE_SIGNING_ALLOWED: "NO"
               TARGETED_DEVICE_FAMILY: "1"
           targets:
