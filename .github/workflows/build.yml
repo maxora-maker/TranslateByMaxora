@@ -1,4 +1,4 @@
-# TranslateByMaxora 0.5.0 - traduction continue et clavier Maxora compact
+# TranslateByMaxora 0.6.0 - frappe réactive et prédictions locales
 # Ce workflow contient les sources : aucun autre fichier n'est requis.
 name: Compiler TranslateByMaxora
 
@@ -61,7 +61,7 @@ jobs:
                                   .foregroundStyle(.teal)
                               Text("Clavier russe en alphabet latin")
                                   .font(.title2.bold())
-                              Text("Version 0.5 • Traduction continue sur l’appareil")
+                              Text("Version 0.6 • Frappe précise et prédictions locales")
                                   .foregroundStyle(.secondary)
 
                               GroupBox("Test hors ligne") {
@@ -114,7 +114,7 @@ jobs:
                                       Text("1. Réglages → Général → Clavier → Claviers.")
                                       Text("2. Ajouter un clavier → TranslateByMaxora.")
                                       Text("3. Ouvre Notes, puis sélectionne le clavier avec le globe.")
-                                      Text("4. Écris en français : après deux secondes sans frappe, la traduction est automatique. Maintiens 123 pour choisir Son système, Vibration ou Silencieux, traduire immédiatement ou restaurer le français.")
+                                      Text("4. Écris en français ou touche une suggestion. Après deux secondes sans frappe, la traduction est automatique. Maintiens 123 pour régler les prédictions, l’aperçu des touches, la correction, le son ou les vibrations, traduire immédiatement ou restaurer le français.")
                                       Text("L’accès complet est facultatif. En cas d’erreur dans Notes, ouvre Réglages → Général → Clavier → Claviers → TranslateByMaxora, puis autorise l’accès complet pour tester. Le clavier utilise uniquement la traduction sur l’appareil et n’envoie pas les textes. Tu peux désactiver cette permission à tout moment.")
                                           .font(.footnote)
                                           .foregroundStyle(.secondary)
@@ -140,6 +140,58 @@ jobs:
           @MainActor
           private final class MaxoraInputView: UIInputView, UIInputViewAudioFeedback {
               var enableInputClicksWhenVisible: Bool { true }
+          }
+          
+          // Separate touch tracking for character keys: the full tile is tappable, and a
+          // horizontal slide within the same row can select the neighbouring character.
+          @MainActor
+          private final class MaxoraTypingKey: UIButton {
+              var baseValue = ""
+              var value = ""
+              var onBegin: ((MaxoraTypingKey, UITouch) -> Void)?
+              var onMove: ((MaxoraTypingKey, UITouch) -> Void)?
+              var onEnd: ((MaxoraTypingKey, UITouch?) -> Void)?
+              var onCancel: ((MaxoraTypingKey) -> Void)?
+              var onAccessiblePress: ((MaxoraTypingKey) -> Void)?
+          
+              func display(_ text: String) {
+                  value = text
+                  configuration?.title = text
+                  accessibilityIdentifier = text
+                  accessibilityLabel = text
+              }
+          
+              override func beginTracking(_ touch: UITouch, with event: UIEvent?) -> Bool {
+                  guard isEnabled else { return false }
+                  _ = super.beginTracking(touch, with: event)
+                  isHighlighted = true
+                  onBegin?(self, touch)
+                  return true
+              }
+          
+              override func continueTracking(_ touch: UITouch, with event: UIEvent?) -> Bool {
+                  _ = super.continueTracking(touch, with: event)
+                  onMove?(self, touch)
+                  return true
+              }
+          
+              override func endTracking(_ touch: UITouch?, with event: UIEvent?) {
+                  super.endTracking(touch, with: event)
+                  isHighlighted = false
+                  onEnd?(self, touch)
+              }
+          
+              override func cancelTracking(with event: UIEvent?) {
+                  super.cancelTracking(with: event)
+                  isHighlighted = false
+                  onCancel?(self)
+              }
+          
+              override func accessibilityActivate() -> Bool {
+                  guard isEnabled else { return false }
+                  onAccessiblePress?(self)
+                  return true
+              }
           }
           
           @MainActor
@@ -195,6 +247,28 @@ jobs:
               private var accentOptions: [String] = []
               private var optionsVisible = false
               private var correctAccents = true
+              private var correctTypos = false
+              private var predictionsEnabled = true
+              private var previewsEnabled = true
+              private var predictionButtons: [UIButton] = []
+              private var predictionValues: [String] = []
+              private var predictionCursor: Cursor?
+              private var predictionSource = ""
+              private var predictionPartial = ""
+              private var predictionTask: Task<Void, Never>?
+              private var predictionVersion = 0
+              private lazy var spellChecker = UITextChecker()
+              private lazy var frenchLanguage = UITextChecker.availableLanguages.first(where: { $0 == "fr_FR" })
+                  ?? UITextChecker.availableLanguages.first(where: { $0.hasPrefix("fr") })
+              private var alphabetKeys: [MaxoraTypingKey] = []
+              private weak var capsKey: UIButton?
+              private let keyPreview = UILabel()
+              private weak var previewOwner: MaxoraTypingKey?
+              private weak var previewedKey: MaxoraTypingKey?
+              private var accentStrip: UIStackView?
+              private var accentSelectedIndex: Int?
+              private var accentStartX: CGFloat = 0
+              private var keyboardHeight: NSLayoutConstraint?
               private var repeatDelete: Task<Void, Never>?
               private var draft = TranslationDraft()
               private var savedCursor: Cursor?
@@ -216,21 +290,37 @@ jobs:
                   if let stored = UserDefaults.standard.string(forKey: "maxora.feedback"),
                      let mode = FeedbackMode(rawValue: stored) { feedbackMode = mode }
                   correctAccents = UserDefaults.standard.object(forKey: "maxora.correctAccents") as? Bool ?? true
+                  correctTypos = UserDefaults.standard.object(forKey: "maxora.correctTypos") as? Bool ?? false
+                  predictionsEnabled = UserDefaults.standard.object(forKey: "maxora.predictions") as? Bool ?? true
+                  previewsEnabled = UserDefaults.standard.object(forKey: "maxora.previews") as? Bool ?? true
+                  view.isMultipleTouchEnabled = true
+                  container.isMultipleTouchEnabled = true
                   feedback = UIImpactFeedbackGenerator(style: .light, view: view)
                   feedback?.prepare()
-                  let height = view.heightAnchor.constraint(equalToConstant: 264)
+                  let height = view.heightAnchor.constraint(equalToConstant: predictionsEnabled ? 296 : 264)
                   height.priority = UILayoutPriority(999)
                   height.isActive = true
+                  keyboardHeight = height
                   container.axis = .vertical
-                  container.spacing = 6
+                  container.spacing = 0
                   container.translatesAutoresizingMaskIntoConstraints = false
                   view.addSubview(container)
                   NSLayoutConstraint.activate([
-                      container.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 6),
-                      container.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -6),
-                      container.topAnchor.constraint(equalTo: view.topAnchor, constant: 6),
-                      container.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -6)
+                      container.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 3),
+                      container.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -3),
+                      container.topAnchor.constraint(equalTo: view.topAnchor, constant: 3),
+                      container.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -3)
                   ])
+                  keyPreview.font = .systemFont(ofSize: 31, weight: .medium)
+                  keyPreview.textAlignment = .center
+                  keyPreview.backgroundColor = Self.accentColor
+                  keyPreview.textColor = .white
+                  keyPreview.layer.cornerRadius = 11
+                  keyPreview.clipsToBounds = true
+                  keyPreview.isUserInteractionEnabled = false
+                  keyPreview.isAccessibilityElement = false
+                  keyPreview.isHidden = true
+                  view.addSubview(keyPreview)
                   toast.font = .systemFont(ofSize: 12, weight: .semibold)
                   toast.textAlignment = .center
                   toast.textColor = .white
@@ -264,7 +354,10 @@ jobs:
                   super.viewWillDisappear(animated)
                   repeatDelete?.cancel()
                   repeatDelete = nil
-                  accentOptions = []
+                  dismissAccent()
+                  hideKeyPreview()
+                  cancelPredictions()
+                  renderPredictions([])
                   optionsVisible = false
                   cancelPending()
                   clearDraft()
@@ -295,10 +388,12 @@ jobs:
           
               // Never edit text after a context or cursor change. The host may expose only a suffix.
               private func syncDraft() {
-                  if let savedCursor, !savedCursor.matches(textDocumentProxy) { clearDraft() }
-                  if !draft.visible.isEmpty,
-                     !(textDocumentProxy.documentContextBeforeInput?.hasSuffix(draft.visible) ?? false) {
-                      clearDraft()
+                  if !draft.visible.isEmpty {
+                      guard let savedCursor, savedCursor.matches(textDocumentProxy),
+                            savedCursor.before?.hasSuffix(draft.visible) == true else {
+                          clearDraft()
+                          return
+                      }
                   }
                   if !translationAllowed { clearDraft() }
               }
@@ -311,12 +406,15 @@ jobs:
                   version += 1
                   task?.cancel()
                   task = nil
-                  busy = false
-                  updateSpace()
+                  if busy {
+                      busy = false
+                      updateSpace()
+                  }
               }
           
               private func updateSpace() {
-                  spaceKey?.configuration?.title = busy ? "Traduction…" : "espace"
+                  let title = busy ? "Traduction…" : "espace"
+                  if spaceKey?.configuration?.title != title { spaceKey?.configuration?.title = title }
               }
           
               private func notice(_ message: String, duration: UInt64 = 2_500_000_000) {
@@ -350,11 +448,14 @@ jobs:
                   switch proxy.autocapitalizationType ?? .sentences {
                   case .none: return false
                   case .allCharacters: return true
-                  case .words: return !(proxy.hasText) || (proxy.documentContextBeforeInput?.last?.isWhitespace ?? false)
+                  case .words:
+                      if let before = savedCursor?.before ?? proxy.documentContextBeforeInput {
+                          return before.isEmpty || (before.last?.isWhitespace ?? false)
+                      }
+                      return !proxy.hasText
                   default: break
                   }
-                  if !proxy.hasText { return true }
-                  guard let before = proxy.documentContextBeforeInput else { return false }
+                  guard let before = savedCursor?.before ?? proxy.documentContextBeforeInput else { return !proxy.hasText }
                   let trimmed = before.trimmingCharacters(in: .whitespacesAndNewlines)
                   if trimmed.isEmpty || before.hasSuffix("\n") { return true }
                   guard let last = trimmed.last, let tail = before.last else { return false }
@@ -366,21 +467,22 @@ jobs:
                   let next: Caps = naturalCaps() ? .once : .off
                   if next != caps {
                       caps = next
-                      if page == .letters && !optionsVisible && accentOptions.isEmpty { buildKeys() }
+                      updateCapsKeys()
                   }
               }
           
-              private func button(_ title: String, kind: KeyKind = .control,
-                                  _ onPress: @escaping () -> Void) -> UIButton {
-                  let b = UIButton(type: .system)
+              // The full button frame receives touches, while the visible key is inset.
+              // This removes the old dead strips between rows and columns.
+              private func styleKey(_ b: UIButton, title: String, kind: KeyKind) {
                   var config = UIButton.Configuration.filled()
                   config.title = title
                   config.baseBackgroundColor = kind == .accent ? Self.accentColor :
                       (kind == .text ? Self.keyBackground : Self.controlBackground)
                   config.baseForegroundColor = kind == .accent ? .white : .label
                   config.cornerStyle = .fixed
-                  config.background.cornerRadius = 10
-                  config.contentInsets = NSDirectionalEdgeInsets(top: 2, leading: 1, bottom: 2, trailing: 1)
+                  config.background.cornerRadius = 9
+                  config.background.backgroundInsets = NSDirectionalEdgeInsets(top: 3, leading: 2, bottom: 3, trailing: 2)
+                  config.contentInsets = NSDirectionalEdgeInsets(top: 5, leading: 3, bottom: 5, trailing: 3)
                   config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
                       var attributes = incoming
                       let size: CGFloat = kind == .text && title.count <= 2 ? 23 : (title.count > 3 ? 13 : 17)
@@ -388,6 +490,14 @@ jobs:
                       return attributes
                   }
                   b.configuration = config
+                  b.titleLabel?.adjustsFontSizeToFitWidth = true
+                  b.titleLabel?.minimumScaleFactor = 0.7
+              }
+          
+              private func button(_ title: String, kind: KeyKind = .control,
+                                  _ onPress: @escaping () -> Void) -> UIButton {
+                  let b = UIButton(type: .system)
+                  styleKey(b, title: title, kind: kind)
                   b.addAction(UIAction { [weak self] _ in
                       self?.tapFeedback()
                       onPress()
@@ -398,8 +508,21 @@ jobs:
               private func row(_ buttons: [UIButton]) -> UIStackView {
                   let s = UIStackView(arrangedSubviews: buttons)
                   s.axis = .horizontal
-                  s.spacing = 4
+                  s.spacing = 0
+                  s.isMultipleTouchEnabled = true
                   s.distribution = .fillEqually
+                  return s
+              }
+          
+              private func wideControlRow(_ buttons: [UIButton]) -> UIStackView {
+                  let s = row(buttons)
+                  guard buttons.count > 2 else { return s }
+                  s.distribution = .fill
+                  let letters = Array(buttons.dropFirst().dropLast())
+                  guard let first = letters.first else { return s }
+                  for key in letters.dropFirst() { key.widthAnchor.constraint(equalTo: first.widthAnchor).isActive = true }
+                  buttons.first?.widthAnchor.constraint(equalTo: first.widthAnchor, multiplier: 1.22).isActive = true
+                  buttons.last?.widthAnchor.constraint(equalTo: first.widthAnchor, multiplier: 1.22).isActive = true
                   return s
               }
           
@@ -425,33 +548,175 @@ jobs:
               }
           
               private func letter(_ value: String) -> UIButton {
-                  let b = button(value, kind: .text) { [weak self] in self?.type(value) }
-                  b.accessibilityIdentifier = value
-                  if !variants(value).isEmpty {
-                      b.accessibilityHint = "Appui prolongé : autres caractères."
-                      let gesture = UILongPressGestureRecognizer(target: self, action: #selector(accentHeld(_:)))
-                      gesture.minimumPressDuration = 0.38
-                      gesture.cancelsTouchesInView = true
-                      b.addGestureRecognizer(gesture)
+                  let key = MaxoraTypingKey(frame: .zero)
+                  key.baseValue = page == .letters ? value.lowercased() : value
+                  styleKey(key, title: value, kind: .text)
+                  key.display(value)
+                  key.onBegin = { [weak self] origin, touch in
+                      guard let self else { return }
+                      if !self.accentOptions.isEmpty { self.dismissAccent() }
+                      self.tapFeedback()
+                      self.trackKey(origin, touch: touch)
                   }
-                  return b
+                  key.onMove = { [weak self] origin, touch in self?.trackKey(origin, touch: touch) }
+                  key.onEnd = { [weak self] origin, touch in
+                      guard let self else { return }
+                      self.hideKeyPreview(owner: origin)
+                      guard self.accentOptions.isEmpty, let touch,
+                            let selected = self.keyUnderFinger(origin, touch: touch) else { return }
+                      self.type(selected.value)
+                  }
+                  key.onCancel = { [weak self] origin in self?.hideKeyPreview(owner: origin) }
+                  key.onAccessiblePress = { [weak self] pressed in
+                      self?.tapFeedback()
+                      self?.type(pressed.value)
+                  }
+                  if !variants(value).isEmpty {
+                      key.accessibilityHint = "Appui prolongé : autres caractères."
+                      let gesture = UILongPressGestureRecognizer(target: self, action: #selector(accentHeld(_:)))
+                      gesture.minimumPressDuration = 0.33
+                      gesture.allowableMovement = 14
+                      gesture.cancelsTouchesInView = true
+                      key.addGestureRecognizer(gesture)
+                  }
+                  if page == .letters { alphabetKeys.append(key) }
+                  return key
+              }
+          
+              private func updateCapsKeys() {
+                  guard page == .letters, !optionsVisible else { return }
+                  // Update existing controls in place: rebuilding a row can cancel a second finger's tap.
+                  for key in alphabetKeys {
+                      let value = caps == .off ? key.baseValue : key.baseValue.uppercased()
+                      if key.value != value { key.display(value) }
+                  }
+                  if let key = capsKey {
+                      key.configuration?.title = caps == .locked ? "⇪" : "⇧"
+                      key.configuration?.baseBackgroundColor = caps == .off ? Self.controlBackground : Self.accentColor
+                      key.configuration?.baseForegroundColor = caps == .off ? .label : .white
+                  }
+              }
+          
+              private func keyUnderFinger(_ origin: MaxoraTypingKey, touch: UITouch) -> MaxoraTypingKey? {
+                  guard let row = origin.superview as? UIStackView else { return nil }
+                  let p = touch.location(in: row)
+                  guard row.bounds.insetBy(dx: -3, dy: -7).contains(p) else { return nil }
+                  for item in row.arrangedSubviews {
+                      guard item.frame.insetBy(dx: 0, dy: -7).contains(p) else { continue }
+                      // Do not turn a slide into an unintended Delete, Return or other command.
+                      return item as? MaxoraTypingKey
+                  }
+                  return origin.frame.insetBy(dx: -3, dy: -7).contains(p) ? origin : nil
+              }
+          
+              private func trackKey(_ origin: MaxoraTypingKey, touch: UITouch) {
+                  guard previewsEnabled, accentOptions.isEmpty,
+                        let selected = keyUnderFinger(origin, touch: touch) else {
+                      hideKeyPreview(owner: origin)
+                      return
+                  }
+                  if previewOwner === origin && previewedKey === selected && !keyPreview.isHidden { return }
+                  previewOwner = origin
+                  previewedKey = selected
+                  let box = selected.convert(selected.bounds, to: view)
+                  let width: CGFloat = max(43, min(58, box.width + 10))
+                  let height: CGFloat = 48
+                  let x = max(3, min(view.bounds.width - width - 3, box.midX - width / 2))
+                  let y = box.minY >= height + 3 ? box.minY - height + 2 : min(view.bounds.height - height - 3, box.maxY - 5)
+                  keyPreview.text = selected.value
+                  keyPreview.frame = CGRect(x: x, y: max(3, y), width: width, height: height)
+                  keyPreview.isHidden = false
+                  view.bringSubviewToFront(keyPreview)
+              }
+          
+              private func hideKeyPreview(owner: MaxoraTypingKey? = nil) {
+                  if let owner, previewOwner !== owner { return }
+                  keyPreview.isHidden = true
+                  previewOwner = nil
+                  previewedKey = nil
+              }
+          
+              private func dismissAccent() {
+                  accentStrip?.removeFromSuperview()
+                  accentStrip = nil
+                  accentOptions = []
+                  accentSelectedIndex = nil
+              }
+          
+              private func selectAccent(_ value: String) {
+                  dismissAccent()
+                  type(value)
               }
           
               @objc private func accentHeld(_ sender: UILongPressGestureRecognizer) {
-                  guard sender.state == .began,
-                        let value = sender.view?.accessibilityIdentifier else { return }
-                  let choices = variants(value)
-                  guard !choices.isEmpty else { return }
-                  cancelPending()
-                  tapFeedback()
-                  accentOptions = [value] + choices
-                  buildKeys()
+                  switch sender.state {
+                  case .began:
+                      guard let key = sender.view as? MaxoraTypingKey else { return }
+                      let choices = variants(key.value)
+                      guard !choices.isEmpty else { return }
+                      cancelPending()
+                      cancelPredictions()
+                      hideKeyPreview()
+                      dismissAccent()
+                      accentOptions = [key.value] + choices
+                      accentStartX = sender.location(in: view).x
+                      let buttons = accentOptions.map { value in
+                          button(value, kind: .text) { [weak self] in self?.selectAccent(value) }
+                      } + [button("×") { [weak self] in
+                          guard let self else { return }
+                          self.dismissAccent()
+                          self.updatePredictions()
+                          self.requestTranslation(delay: true)
+                      }]
+                      let strip = row(buttons)
+                      strip.backgroundColor = Self.boardBackground
+                      strip.layer.cornerRadius = 11
+                      strip.layer.shadowColor = UIColor.black.cgColor
+                      strip.layer.shadowOpacity = 0.22
+                      strip.layer.shadowRadius = 6
+                      strip.layer.shadowOffset = CGSize(width: 0, height: 2)
+                      let box = key.convert(key.bounds, to: view)
+                      let width = min(view.bounds.width - 8, CGFloat(buttons.count) * 47)
+                      let x = max(4, min(view.bounds.width - width - 4, box.midX - 23))
+                      let y = box.minY >= 52 ? box.minY - 52 : min(view.bounds.height - 52, box.maxY)
+                      strip.frame = CGRect(x: x, y: max(2, y), width: width, height: 50)
+                      view.addSubview(strip)
+                      accentStrip = strip
+                  case .changed:
+                      guard let strip = accentStrip else { return }
+                      let p = sender.location(in: view)
+                      guard abs(p.x - accentStartX) > 8, strip.frame.insetBy(dx: 0, dy: -65).contains(p) else { return }
+                      let width = strip.bounds.width / CGFloat(accentOptions.count + 1)
+                      let index = Int((p.x - strip.frame.minX) / max(width, 1))
+                      guard accentOptions.indices.contains(index) else { return }
+                      accentSelectedIndex = index
+                      for (i, element) in strip.arrangedSubviews.enumerated() {
+                          (element as? UIButton)?.configuration?.baseBackgroundColor = i == index ? Self.accentColor : Self.keyBackground
+                          (element as? UIButton)?.configuration?.baseForegroundColor = i == index ? .white : .label
+                      }
+                  case .ended:
+                      // A deliberate slide chooses the accent immediately. Without a slide,
+                      // leave the choices visible so the user can tap the desired character.
+                      if let index = accentSelectedIndex, accentOptions.indices.contains(index) {
+                          selectAccent(accentOptions[index])
+                      }
+                  case .cancelled, .failed:
+                      if accentStrip != nil {
+                          dismissAccent()
+                          updatePredictions()
+                          requestTranslation(delay: true)
+                      }
+                  default: break
+                  }
               }
           
               @objc private func optionsHeld(_ sender: UILongPressGestureRecognizer) {
                   guard sender.state == .began else { return }
                   cancelPending()
                   syncDraft()
+                  cancelPredictions()
+                  dismissAccent()
+                  hideKeyPreview()
                   tapFeedback()
                   optionsVisible = true
                   buildKeys()
@@ -461,6 +726,8 @@ jobs:
                   switch sender.state {
                   case .began:
                       cancelPending()
+                      cancelPredictions()
+                      dismissAccent()
                       clearDraft()
                   case .changed:
                       let distance = sender.translation(in: view).x
@@ -471,6 +738,7 @@ jobs:
                       }
                   case .ended, .cancelled, .failed:
                       refreshCaps()
+                      updatePredictions()
                   default: break
                   }
               }
@@ -483,8 +751,11 @@ jobs:
                       tapFeedback()
                       erase()
                       repeatDelete = Task { @MainActor [weak self] in
+                          var count = 0
                           while !Task.isCancelled {
-                              do { try await Task.sleep(nanoseconds: 115_000_000) } catch { return }
+                              let delay: UInt64 = count < 8 ? 100_000_000 : 65_000_000
+                              do { try await Task.sleep(nanoseconds: delay) } catch { return }
+                              count += 1
                               guard let self, self.view.window != nil,
                                     self.textDocumentProxy.documentIdentifier == id,
                                     self.textDocumentProxy.hasText else { return }
@@ -526,12 +797,17 @@ jobs:
                           lastShiftTap = now
                       }
                   }
-                  buildKeys()
+                  if page == .letters {
+                      updateCapsKeys()
+                      updatePredictions()
+                  } else {
+                      buildKeys()
+                  }
               }
           
               private func closePanel() {
                   optionsVisible = false
-                  accentOptions = []
+                  dismissAccent()
                   buildKeys()
                   requestTranslation(delay: true)
               }
@@ -543,6 +819,13 @@ jobs:
               }
           
               private func buildKeys() {
+                  cancelPredictions()
+                  dismissAccent()
+                  hideKeyPreview()
+                  alphabetKeys = []
+                  capsKey = nil
+                  predictionButtons = []
+                  keyboardHeight?.constant = predictionsEnabled && !isNumericField ? 296 : 264
                   for old in container.arrangedSubviews {
                       container.removeArrangedSubview(old)
                       old.removeFromSuperview()
@@ -553,12 +836,31 @@ jobs:
                       let sounds = button("Son système", kind: feedbackMode == .sound ? .accent : .control) { [weak self] in self?.chooseFeedback(.sound) }
                       let haptic = button("Vibration", kind: feedbackMode == .vibration ? .accent : .control) { [weak self] in self?.chooseFeedback(.vibration) }
                       let silent = button("Silencieux", kind: feedbackMode == .silent ? .accent : .control) { [weak self] in self?.chooseFeedback(.silent) }
-                      let spelling = button(correctAccents ? "Correction accents ✓" : "Correction accents", kind: correctAccents ? .accent : .control) { [weak self] in
+                      let spelling = button(correctAccents ? "Accents ✓" : "Accents", kind: correctAccents ? .accent : .control) { [weak self] in
                           guard let self else { return }
                           self.correctAccents.toggle()
                           UserDefaults.standard.set(self.correctAccents, forKey: "maxora.correctAccents")
                           self.buildKeys()
                       }
+                      let predictions = button(predictionsEnabled ? "Prédictions ✓" : "Prédictions", kind: predictionsEnabled ? .accent : .control) { [weak self] in
+                          guard let self else { return }
+                          self.predictionsEnabled.toggle()
+                          UserDefaults.standard.set(self.predictionsEnabled, forKey: "maxora.predictions")
+                          self.buildKeys()
+                      }
+                      let previews = button(previewsEnabled ? "Aperçu ✓" : "Aperçu", kind: previewsEnabled ? .accent : .control) { [weak self] in
+                          guard let self else { return }
+                          self.previewsEnabled.toggle()
+                          UserDefaults.standard.set(self.previewsEnabled, forKey: "maxora.previews")
+                          self.buildKeys()
+                      }
+                      let typos = button(correctTypos ? "Fautes ✓" : "Fautes", kind: correctTypos ? .accent : .control) { [weak self] in
+                          guard let self else { return }
+                          self.correctTypos.toggle()
+                          UserDefaults.standard.set(self.correctTypos, forKey: "maxora.correctTypos")
+                          self.buildKeys()
+                      }
+                      typos.accessibilityHint = "Corriger les fautes de frappe non ambiguës."
                       let translate = button("Traduire maintenant", kind: .accent) { [weak self] in
                           guard let self else { return }
                           self.optionsVisible = false
@@ -572,26 +874,25 @@ jobs:
                           self.optionsVisible = false
                           self.buildKeys()
                           if self.draft.canRestore { self.restoreOriginal() }
-                          else { self.cancelPending(); self.clearDraft() }
+                          else { self.cancelPending(); self.clearDraft(); self.updatePredictions() }
                       }
                       restore.isEnabled = draft.canRestore || draft.dirty
                       let close = button("Revenir au clavier") { [weak self] in self?.closePanel() }
-                      addRows([row([sounds, haptic, silent]), row([spelling]), row([translate, restore]), row([close])])
+                      addRows([row([sounds, haptic, silent]), row([predictions, previews]), row([spelling, typos]), row([translate, restore]), row([close])])
                       return
                   }
           
-                  if !accentOptions.isEmpty {
-                      let choices = accentOptions.map { value in
-                          button(value, kind: .text) { [weak self] in
-                              guard let self else { return }
-                              self.accentOptions = []
-                              self.type(value)
-                              self.buildKeys()
-                          }
+                  if predictionsEnabled && translationAllowed && page == .letters {
+                      let predictions: [UIButton] = (0..<3).map { index in
+                          let key = button(" ", kind: .control) { [weak self] in self?.selectPrediction(index) }
+                          key.accessibilityLabel = "Suggestion"
+                          key.isEnabled = false
+                          return key
                       }
-                      container.addArrangedSubview(row(choices))
-                      container.addArrangedSubview(row([button("Annuler") { [weak self] in self?.closePanel() }]))
-                      return
+                      predictionButtons = predictions
+                      let suggestionRow = row(predictions)
+                      suggestionRow.heightAnchor.constraint(equalToConstant: 34).isActive = true
+                      container.addArrangedSubview(suggestionRow)
                   }
           
                   let lines: [[String]]
@@ -630,10 +931,11 @@ jobs:
                               } else { self.shift() }
                           }
                           shiftKey.accessibilityLabel = page == .letters ? "Majuscule, double appui pour verrouiller" : "Changer de page"
+                          if page == .letters { capsKey = shiftKey }
                           keys.insert(shiftKey, at: 0)
                           keys.append(deleteButton())
                       }
-                      rows.append(row(keys))
+                      rows.append(index == 2 ? wideControlRow(keys) : row(keys))
                   }
           
                   var bottomKeys: [UIButton] = []
@@ -648,7 +950,7 @@ jobs:
                       self.page = self.page == .numbers || self.page == .symbols ? .letters : .numbers
                       self.buildKeys()
                   }
-                  symbols.accessibilityHint = "Maintiens pour régler les sons, les vibrations et la traduction."
+                  symbols.accessibilityHint = "Maintiens pour régler les prédictions, l’aperçu, le son, les vibrations et la traduction."
                   let panel = UILongPressGestureRecognizer(target: self, action: #selector(optionsHeld(_:)))
                   panel.minimumPressDuration = 0.45
                   panel.cancelsTouchesInView = true
@@ -675,9 +977,10 @@ jobs:
                   bottomKeys.append(enter)
                   let bottom = UIStackView(arrangedSubviews: bottomKeys)
                   bottom.axis = .horizontal
-                  bottom.spacing = 4
+                  bottom.spacing = 0
+                  bottom.isMultipleTouchEnabled = true
                   bottom.distribution = .fill
-                  space.widthAnchor.constraint(equalTo: bottom.widthAnchor, multiplier: 0.38).isActive = true
+                  space.widthAnchor.constraint(equalTo: bottom.widthAnchor, multiplier: 0.43).isActive = true
                   enter.widthAnchor.constraint(equalTo: bottom.widthAnchor, multiplier: 0.17).isActive = true
                   let small = bottomKeys.filter { $0 !== space && $0 !== enter }
                   if let first = small.first {
@@ -686,6 +989,7 @@ jobs:
                   rows.append(bottom)
                   addRows(rows)
                   updateSpace()
+                  updatePredictions()
               }
           
               private func returnTitle() -> String {
@@ -699,24 +1003,140 @@ jobs:
                   }
               }
           
-              // Only accent-only corrections from the system's French dictionary; never change
-              // names, slang, or spellings to an unrelated suggestion.
+              private func cancelPredictions(disable: Bool = true) {
+                  predictionVersion += 1
+                  predictionTask?.cancel()
+                  predictionTask = nil
+                  predictionCursor = nil
+                  predictionSource = ""
+                  predictionPartial = ""
+                  predictionValues = []
+                  if disable {
+                      for key in predictionButtons where key.isEnabled { key.isEnabled = false }
+                  }
+              }
+          
+              private func renderPredictions(_ values: [String]) {
+                  predictionValues = values
+                  for (index, key) in predictionButtons.enumerated() {
+                      let word = values.indices.contains(index) ? values[index] : ""
+                      if key.configuration?.title != word { key.configuration?.title = word }
+                      let label = word.isEmpty ? "Aucune suggestion" : "Insérer \(word)"
+                      if key.accessibilityLabel != label { key.accessibilityLabel = label }
+                      if key.isEnabled != !word.isEmpty { key.isEnabled = !word.isEmpty }
+                  }
+              }
+          
+              // Fast lexical suggestions immediately; system dictionary work is delayed
+              // until the user briefly pauses, so it never runs for every rapid keystroke.
+              private func updatePredictions() {
+                  cancelPredictions(disable: false)
+                  guard predictionsEnabled, translationAllowed,
+                        page == .letters, !optionsVisible, accentOptions.isEmpty,
+                        !predictionButtons.isEmpty else { renderPredictions([]); return }
+                  let source = draft.french
+                  let partial = FrenchPrediction.partialWord(in: draft.rawTail)
+                  let cursor = savedCursor ?? Cursor(textDocumentProxy)
+                  guard cursor.selection?.isEmpty ?? true else {
+                      renderPredictions([])
+                      return
+                  }
+                  predictionCursor = cursor
+                  predictionSource = source
+                  predictionPartial = partial
+                  let capitalize = caps != .off
+                  let uppercase = caps == .locked
+                  renderPredictions(FrenchPrediction.suggestions(source: source, partial: partial,
+                      capitalize: capitalize, uppercase: uppercase))
+                  guard partial.count >= 2 else { return }
+                  let token = predictionVersion
+                  predictionTask = Task { @MainActor [weak self] in
+                      do { try await Task.sleep(nanoseconds: 175_000_000) } catch { return }
+                      guard let self, self.predictionVersion == token,
+                            self.draft.french == source,
+                            FrenchPrediction.partialWord(in: self.draft.rawTail) == partial,
+                            cursor.matches(self.textDocumentProxy),
+                            let language = self.frenchLanguage else { return }
+                      let range = NSRange(location: 0, length: (partial as NSString).length)
+                      let checker = self.spellChecker
+                      let wrong = checker.rangeOfMisspelledWord(in: partial, range: range,
+                          startingAt: 0, wrap: false, language: language)
+                      let guesses = wrong == range ? (checker.guesses(forWordRange: range, in: partial, language: language) ?? []) : []
+                      let completions = checker.completions(forPartialWordRange: range, in: partial, language: language) ?? []
+                      guard !Task.isCancelled, self.predictionVersion == token else { return }
+                      self.renderPredictions(FrenchPrediction.suggestions(source: source, partial: partial,
+                          system: guesses + completions, capitalize: capitalize, uppercase: uppercase))
+                  }
+              }
+          
+              private func selectPrediction(_ index: Int) {
+                  guard predictionValues.indices.contains(index),
+                        let cursor = predictionCursor,
+                        cursor.matches(textDocumentProxy), cursor.selection?.isEmpty ?? true,
+                        predictionSource == draft.french,
+                        predictionPartial == FrenchPrediction.partialWord(in: draft.rawTail) else {
+                      syncDraft()
+                      updatePredictions()
+                      return
+                  }
+                  let value = predictionValues[index]
+                  let partial = predictionPartial
+                  cancelPending()
+                  cancelPredictions()
+                  dismissAccent()
+                  syncDraft()
+                  let proxy = textDocumentProxy
+                  var inserted = value + " "
+                  if !partial.isEmpty {
+                      // Replace only the raw French word actually typed by this keyboard.
+                      guard draft.rawTail.hasSuffix(partial),
+                            proxy.documentContextBeforeInput?.hasSuffix(draft.visible) == true else {
+                          updatePredictions()
+                          return
+                      }
+                      for _ in partial {
+                          proxy.deleteBackward()
+                          draft.eraseRawCharacter()
+                      }
+                  } else {
+                      let preceding: String? = draft.french.isEmpty ? cursor.before : draft.french
+                      if let last = preceding?.last, !last.isWhitespace,
+                         last.isLetter || last.isNumber || ".!?".contains(last) {
+                          inserted = " " + inserted
+                      }
+                  }
+                  proxy.insertText(inserted)
+                  if translationAllowed { draft.append(inserted) }
+                  rememberCursor()
+                  lastShiftTap = 0
+                  refreshCaps()
+                  updatePredictions()
+                  requestTranslation(delay: true, prepared: true)
+              }
+          
+              // Accent-only correction plus optional conservative one-edit typo correction.
+              // Ambiguous dictionary alternatives are shown to the user instead.
               private func correctLastWord() {
-                  guard correctAccents, translationAllowed,
+                  guard correctAccents || correctTypos, translationAllowed,
                         textDocumentProxy.autocorrectionType != .no else { return }
                   let word = String(draft.rawTail.reversed().prefix(while: { $0.isLetter }).reversed())
                   guard word.count >= 3, word == word.lowercased(),
-                        let language = UITextChecker.availableLanguages.first(where: { $0.hasPrefix("fr") }) else { return }
+                        let language = frenchLanguage else { return }
                   let range = NSRange(location: 0, length: (word as NSString).length)
-                  let checker = UITextChecker()
+                  let checker = spellChecker
                   let wrong = checker.rangeOfMisspelledWord(in: word, range: range,
                       startingAt: 0, wrap: false, language: language)
                   guard wrong.location != NSNotFound, wrong == range else { return }
                   let folded = word.folding(options: [.diacriticInsensitive], locale: Locale(identifier: "fr"))
-                  let matches = (checker.guesses(forWordRange: range, in: word, language: language) ?? []).filter {
+                  let guesses = checker.guesses(forWordRange: range, in: word, language: language) ?? []
+                  let matches = guesses.filter {
                       $0.folding(options: [.diacriticInsensitive], locale: Locale(identifier: "fr")) == folded
                   }
-                  guard matches.count == 1, let corrected = matches.first, corrected != word,
+                  let corrected: String?
+                  if correctAccents, matches.count == 1 { corrected = matches.first }
+                  else if correctTypos { corrected = FrenchPrediction.conservativeTypo(word, guesses: guesses) }
+                  else { corrected = nil }
+                  guard let corrected, corrected != word,
                         textDocumentProxy.documentContextBeforeInput?.hasSuffix(draft.visible) == true else { return }
                   for _ in word {
                       textDocumentProxy.deleteBackward()
@@ -728,6 +1148,7 @@ jobs:
           
               private func type(_ value: String) {
                   cancelPending()
+                  dismissAccent()
                   syncDraft()
                   let proxy = textDocumentProxy
                   if let selected = proxy.selectedText, !selected.isEmpty { clearDraft() }
@@ -749,11 +1170,13 @@ jobs:
                   rememberCursor()
                   lastShiftTap = 0
                   refreshCaps()
-                  requestTranslation(delay: true)
+                  updatePredictions()
+                  requestTranslation(delay: true, prepared: true)
               }
           
               private func erase() {
                   cancelPending()
+                  dismissAccent()
                   syncDraft()
                   let proxy = textDocumentProxy
                   if let selected = proxy.selectedText, !selected.isEmpty {
@@ -764,7 +1187,8 @@ jobs:
                   proxy.deleteBackward()
                   rememberCursor()
                   refreshCaps()
-                  requestTranslation(delay: true)
+                  updatePredictions()
+                  requestTranslation(delay: true, prepared: true)
               }
           
               private func newLine() {
@@ -779,19 +1203,23 @@ jobs:
                   clearDraft()
                   textDocumentProxy.insertText("\n")
                   refreshCaps()
+                  updatePredictions()
               }
           
-              private func requestTranslation(delay: Bool, returnRequested: Bool = false) {
-                  cancelPending()
-                  syncDraft()
+              private func requestTranslation(delay: Bool, returnRequested: Bool = false, prepared: Bool = false) {
+                  // A typing event already cancelled obsolete work and captured the precise cursor.
+                  // Reuse that snapshot rather than querying the text proxy again for every key.
+                  if !prepared {
+                      cancelPending()
+                      syncDraft()
+                  }
                   guard !optionsVisible, accentOptions.isEmpty, translationAllowed,
                         draft.dirty, draft.canTranslate,
-                        let before = textDocumentProxy.documentContextBeforeInput,
-                        before.hasSuffix(draft.visible),
-                        textDocumentProxy.selectedText?.isEmpty ?? true else { return }
+                        let snapshot = savedCursor,
+                        snapshot.before?.hasSuffix(draft.visible) == true,
+                        snapshot.selection?.isEmpty ?? true else { return }
                   let original = draft.french
                   let expectedVisible = draft.visible
-                  let snapshot = Cursor(textDocumentProxy)
                   let token = version
                   task = Task { @MainActor [weak self] in
                       guard let self else { return }
@@ -837,6 +1265,7 @@ jobs:
                           self.updateSpace()
                           if returnRequested { self.notice("Traduit. Appuie à nouveau pour valider.") }
                           if self.caps != .locked { self.refreshCaps() }
+                          self.updatePredictions()
                       } catch {
                           guard !Task.isCancelled, self.version == token else { return }
                           self.busy = false
@@ -861,39 +1290,39 @@ jobs:
                   draft.restored()
                   rememberCursor()
                   refreshCaps()
+                  updatePredictions()
               }
           }
           MAXORA_FILE_3
           cat > 'README.md' <<'MAXORA_FILE_4'
-          # TranslateByMaxora — 0.5.0
+          # TranslateByMaxora — 0.6.0
           
           Prototype iPhone / iOS 26.0+. Français → russe → translittération latine.
-          La version 0.4 a été testée avec succès par l’utilisateur dans l’extension clavier. La version 0.5 doit être vérifiée à son tour sur l’iPhone.
+          La traduction de la version 0.5 a été validée par l’utilisateur dans son clavier. Le moteur OfflineTranslator et la logique de brouillon restent inchangés.
           
-          ## Nouveautés
-          - Traduction automatique après deux secondes de pause, sans barre AUTO ni statut permanent.
-          - La phrase française est conservée uniquement en mémoire pour retranscrire la phrase complète lorsque l’utilisateur reprend la frappe, sous réserve du contexte disponible auprès d’iOS. Elle n’est pas journalisée ni persistée.
-          - À partir d’iOS 26.4, préférence pour la stratégie Apple highFidelity (Apple Intelligence si disponible pour ces langues), avec retour au moteur local lowLatency si nécessaire. Aucune API distante ; aucune transmission des phrases à un serveur.
-          - Clavier AZERTY Maxora compact, majuscules automatiques et verrouillage par double appui, appui prolongé pour les accents, chiffres et deux pages de symboles, une sélection d’émojis, effacement continu, double-espace pour un point, déplacement horizontal du curseur depuis l’espace, correction prudente des accents via le dictionnaire système.
-          - Maintenir 123/ABC pour choisir son système, vibration ou silence, demander la traduction immédiatement et restaurer le français. Les modes son et vibration sont exclusifs. Le clic est fourni par UIKit et respecte les réglages de son du système ; une extension n’a pas d’accès public fiable aux réglages de son/haptique ou à l’état silencieux pour changer automatiquement de mode.
-          - Dans les champs email, URL, téléphone ou numériques, la traduction automatique est désactivée.
+          ## Nouveautés de la frappe
+          - Les touches occupent toute leur cellule tactile ; l’espace visible entre les touches n’est plus une zone morte. L’utilisateur peut glisser légèrement vers une lettre voisine avant de relâcher. Les touches de commande ne sont pas déclenchées par ce glissement.
+          - Les majuscules mettent à jour les touches existantes au lieu de reconstruire les rangées. Moins de requêtes redondantes au proxy du champ de texte. Effacement continu accéléré et aperçus de caractères pendant l’appui.
+          - Les accents s’affichent dans un panneau flottant temporaire : maintenir la lettre, glisser vers un choix puis relâcher ou toucher l’accent.
+          - La barre supérieure à trois suggestions propose des mots suivants et des complétions en français (lexique contextuel embarqué et UITextChecker local). Les complétions du dictionnaire sont différées pendant une courte pause. Le moteur prédictif privé d’Apple n’est pas reproduit. Aucune collecte ni apprentissage persistant de ce qui est saisi.
+          - Maintenir 123/ABC pour activer ou désactiver Prédictions, Aperçu, Accents, Fautes (correction conservatrice facultative désactivée par défaut), et choisir Son système, Vibration ou Silencieux. La traduction automatique est toujours active. Une suggestion explicite remplace uniquement le mot français effectivement saisi par ce clavier, sous contrôle du texte et du curseur.
+          - Clavier AZERTY Maxora distinct, symboles, sélection d’émojis, verrouillage des majuscules, déplacement du curseur, double espace pour le point.
           
-          ## Installation et essai
-          1. Télécharger le français et le russe dans Traduire.
-          2. Signer et installer l’IPA localement avec iloader ou AltStore Classic, en conservant l’extension clavier.
-          3. Vérifier la traduction interne de l’application en mode avion.
-          4. Ajouter le clavier depuis Réglages > Général > Clavier > Claviers. L’accès complet reste facultatif, mais peut être nécessaire au moteur Apple dans l’extension. Il ne modifie pas notre traitement local des textes.
-          5. Ouvrir Notes, sélectionner Maxora, taper une phrase courte, attendre la traduction puis continuer la phrase et attendre de nouveau.
-          6. Tester la frappe, les sons et les vibrations, puis TikTok. La disponibilité des claviers tiers et du texte contextuel dépend de l’application.
-          7. Appuyer à nouveau sur Retour après une traduction déclenchée par Retour : aucun envoi n’est automatique.
+          ## Confidentialité et traduction
+          - Traduction automatique après deux secondes de pause ; la phrase française est conservée uniquement en mémoire pendant la composition afin de conserver le contexte.
+          - iOS 26.4+ : stratégie locale highFidelity si disponible, repli sur lowLatency. Aucun serveur ni client réseau, aucun stockage des phrases. L’accès complet reste facultatif et configurable par l’utilisateur.
+          - Dans les champs email, URL, téléphone ou numériques, la traduction et les prédictions automatiques sont désactivées. Les réglages de son fournis par iOS contrôlent l’audibilité du son système.
+          - Ne pas envoyer automatiquement de texte. Si le curseur ou le suffixe change, aucun remplacement ni correction de ce texte n’est effectué.
           
-          Limites : pas d’identité visuelle Apple à l’identique, pas de dictée, de prédiction complète, de clavier emoji exhaustif ni d’autocorrection native complète. Le retour sonore et le mode de haute qualité doivent être vérifiés sur l’iPhone. La translittération est une convention latine lisible, non une prononciation phonétique française. Une mauvaise traduction reste possible.
-          Le délai de deux secondes est un déclencheur et non une garantie de durée totale. Si le texte ou le curseur change, ou si iOS ne donne pas suffisamment de contexte au clavier, le remplacement est annulé ; le texte reste inchangé. Le texte source reste uniquement en mémoire locale pendant la composition et est abandonné lorsque le contexte change ou si le clavier est fermé.
-          Ne pas utiliser cet IPA non signé directement : iloader ou AltStore doit le signer.
+          ## Essai sur l’iPhone
+          1. Télécharger le français et le russe dans Traduire puis signer et installer l’IPA localement avec iloader ou AltStore Classic.
+          2. Ajouter le clavier depuis Réglages > Général > Clavier > Claviers. Autoriser l’accès complet si nécessaire pour le moteur local.
+          3. Vérifier la traduction interne de l’application et le clavier dans Notes en mode avion : taper vite, toucher les bords des touches, maintenir une voyelle et choisir un accent, tester une suggestion comme « je te » → « souhaite », poursuivre la phrase après traduction, et vérifier que le curseur ne bouge pas de façon inattendue.
+          4. Tester ensuite dans TikTok. La disponibilité des claviers tiers et du texte contextuel dépend de l’application.
+          5. Pour valider une phrase dont la traduction est encore en cours, appuyer une deuxième fois sur Retour après le résultat.
           
-          ## Compilation
-          Sur macOS : xcodegen generate, puis xcodebuild -project TranslateByMaxora.xcodeproj -scheme TranslateByMaxora -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO build.
-          Le workflow build.yml teste la translittération et les transitions de brouillon avant de générer un IPA non signé avec l’extension.
+          Limites : interface distincte du clavier d’origine ; prédictions basiques et correction prudente, pas de dictée, d’apprentissage personnalisé, ni de clavier emoji exhaustif. Les performances tactiles, les suggestions du dictionnaire, le son et les vibrations restent à valider sur l’appareil. La traduction n’est pas garantie parfaite.
+          Le workflow build.yml teste la translittération, les transitions du brouillon et les prédictions avant de générer un IPA non signé avec l’extension. L’IPA doit être signé localement avant installation.
           MAXORA_FILE_4
           cat > 'Shared/OfflineTranslator.swift' <<'MAXORA_FILE_6'
           import Foundation
@@ -1024,6 +1453,154 @@ jobs:
               }
           }
           MAXORA_FILE_8
+          cat > 'Shared/FrenchPrediction.swift' <<'MAXORA_FILE_11'
+          import Foundation
+          
+          // Small, static French vocabulary and contextual transitions. Nothing typed is retained.
+          enum FrenchPrediction {
+              private static let next: [String: [String]] = [
+                  "": ["je", "tu", "bonjour"],
+                  "je": ["suis", "te", "veux", "vais", "peux", "pense", "ne", "vous", "dois", "t'aime"],
+                  "tu": ["es", "as", "veux", "peux", "vas", "me", "sais", "ne"],
+                  "il": ["est", "a", "va", "faut", "y"],
+                  "elle": ["est", "a", "va", "me"],
+                  "on": ["est", "va", "peut", "se"],
+                  "nous": ["sommes", "avons", "allons", "pouvons"],
+                  "vous": ["êtes", "avez", "voulez", "pouvez"],
+                  "ils": ["sont", "ont", "vont"],
+                  "je te": ["souhaite", "remercie", "dis", "comprends", "jure", "prie"],
+                  "je suis": ["content", "désolé", "fatigué", "en", "très"],
+                  "je veux": ["te", "bien", "que", "aller", "voir", "savoir"],
+                  "je vais": ["bien", "te", "faire", "aller", "venir"],
+                  "tu me": ["manques", "dis", "comprends", "fais"],
+                  "comment": ["ça", "vas", "va", "allez", "faire"],
+                  "ça": ["va", "marche", "fait", "veut", "dépend"],
+                  "comment ça": ["va", "marche", "se"],
+                  "merci": ["beaucoup", "pour", "à", "de"],
+                  "bonne": ["journée", "soirée", "nuit", "année", "chance"],
+                  "bon": ["jour", "soir", "courage", "appétit"],
+                  "une": ["bonne", "belle", "petite", "grande", "fois", "chose"],
+                  "un": ["bon", "peu", "jour", "ami", "message", "moment"],
+                  "le": ["temps", "jour", "soir", "même", "monde"],
+                  "la": ["vie", "nuit", "journée", "suite", "maison"],
+                  "les": ["gens", "jours", "choses", "amis"],
+                  "mon": ["ami", "frère", "cœur", "amour", "téléphone"],
+                  "ma": ["femme", "vie", "famille", "maison"],
+                  "ton": ["ami", "frère", "message", "nom"],
+                  "ta": ["journée", "vie", "famille", "maison"],
+                  "te": ["souhaite", "voir", "dire", "parler", "répondre"],
+                  "que": ["tu", "je", "ça", "vous", "nous"],
+                  "pour": ["toi", "moi", "ça", "le", "la", "faire"],
+                  "avec": ["toi", "moi", "les", "mon", "ma"],
+                  "de": ["la", "le", "toi", "moi", "faire", "nouveau"],
+                  "à": ["toi", "moi", "la", "demain", "bientôt"],
+                  "pas": ["de", "du", "encore", "vraiment"],
+                  "très": ["bien", "bon", "bonne", "content", "beau"],
+                  "et": ["toi", "moi", "puis", "vous", "le", "la"],
+                  "mais": ["je", "tu", "ça", "c'est"],
+                  "aime": ["bien", "beaucoup", "ça", "la"],
+                  "souhaite": ["une", "un", "beaucoup"],
+                  "désolé": ["pour", "je", "de"],
+                  "c'est": ["bien", "bon", "quoi", "pas", "vrai", "ça"],
+                  "j'ai": ["un", "une", "pas", "envie", "besoin", "fait"],
+                  "j'aime": ["bien", "ça", "beaucoup", "toi"]
+              ]
+              private static let general = [
+                  "je", "tu", "bonjour", "salut", "merci", "oui", "non", "comment", "ça", "bien",
+                  "bon", "bonne", "journée", "soirée", "nuit", "année", "amour", "ami", "amie",
+                  "avec", "aujourd'hui", "demain", "hier", "maintenant", "toujours", "encore",
+                  "aussi", "alors", "aller", "après", "avant", "attention", "aucun", "autre", "avoir",
+                  "beaucoup", "bientôt", "bienvenue", "besoin", "belle", "beau", "bizarre",
+                  "c'est", "chose", "comprendre", "comprends", "content", "courage", "crois",
+                  "désolé", "depuis", "déjà", "dire", "donc", "dormir", "d'accord", "demandé",
+                  "être", "envie", "enfin", "envoi", "espère", "excellent", "excuse",
+                  "faire", "famille", "frère", "femme", "fille", "fois", "français", "fonctionne",
+                  "grand", "grande", "heure", "heureux", "histoire", "homme",
+                  "ici", "ils", "il", "important", "incroyable", "j'ai", "j'aime", "jour", "jouer",
+                  "le", "la", "les", "là", "lire", "lui", "longtemps",
+                  "ma", "mais", "mal", "marche", "même", "message", "mieux", "moi", "mon", "monde",
+                  "nous", "nouveau", "nouvelle", "ne", "nom", "notre", "normal",
+                  "on", "oui", "où", "ouvrir", "oublier", "ok",
+                  "pas", "parce", "parfait", "parler", "partir", "pense", "petit", "petite",
+                  "plaisir", "plus", "pour", "pourquoi", "pouvoir", "près", "premier", "prends",
+                  "quand", "que", "quel", "quelle", "quoi", "quelque", "remercie", "rendez-vous",
+                  "répondre", "regarde", "reviens", "rien", "russe", "sais", "salut", "seulement",
+                  "soir", "souhaite", "suis", "super", "sur", "surtout", "sûr", "temps", "téléphone",
+                  "te", "toi", "ton", "ta", "tout", "toute", "très", "traduire", "travail",
+                  "un", "une", "utiliser", "vais", "vas", "venir", "vrai", "vraiment", "veux",
+                  "vie", "voir", "voilà", "vouloir", "vous"
+              ]
+          
+              private static func folded(_ text: String) -> String {
+                  text.lowercased().folding(options: [.diacriticInsensitive], locale: Locale(identifier: "fr"))
+              }
+          
+              private static let indexedWords = general.map { (word: $0, folded: folded($0)) }
+          
+              // Only one plausible one-character error, insertion, deletion or adjacent transposition.
+              // More ambiguous corrections remain suggestions, never automatic replacements.
+              static func conservativeTypo(_ word: String, guesses: [String]) -> String? {
+                  guard word.count >= 4, word == word.lowercased(), word.allSatisfy({ $0.isLetter }) else { return nil }
+                  let source = Array(folded(word))
+                  func oneEdit(_ other: String) -> Bool {
+                      let target = Array(folded(other))
+                      guard source != target, abs(source.count - target.count) <= 1 else { return false }
+                      if source.count == target.count {
+                          let different = source.indices.filter { source[$0] != target[$0] }
+                          if different.count == 1 { return true }
+                          if different.count == 2, different[1] == different[0] + 1 {
+                              return source[different[0]] == target[different[1]] && source[different[1]] == target[different[0]]
+                          }
+                          return false
+                      }
+                      let longer = source.count > target.count ? source : target
+                      let shorter = source.count > target.count ? target : source
+                      return longer.indices.contains { i in
+                          var edited = longer
+                          edited.remove(at: i)
+                          return edited == shorter
+                      }
+                  }
+                  let candidates = Set(guesses.filter { $0 == $0.lowercased() && $0.allSatisfy({ $0.isLetter }) && oneEdit($0) })
+                  return candidates.count == 1 ? candidates.first : nil
+              }
+          
+              static func partialWord(in rawTail: String) -> String {
+                  String(rawTail.reversed().prefix(while: { $0.isLetter || $0 == "'" || $0 == "’" }).reversed())
+              }
+          
+              static func suggestions(source: String, partial: String, system: [String] = [],
+                                      capitalize: Bool = false, uppercase: Bool = false) -> [String] {
+                  let prefix = folded(partial)
+                  let context = String(source.dropLast(min(source.count, partial.count)))
+                  let words = context.lowercased().split(whereSeparator: { !$0.isLetter && $0 != "'" && $0 != "’" }).map(String.init)
+                  let last = words.last ?? ""
+                  let pair = words.suffix(2).joined(separator: " ")
+                  let afterSentence = context.trimmingCharacters(in: .whitespacesAndNewlines).last.map { ".!?".contains($0) } ?? true
+                  let contextual = afterSentence ? (next[""] ?? []) : ((next[pair] ?? []) + (next[last] ?? []))
+                  let pool: [String]
+                  if partial.isEmpty {
+                      pool = contextual + (next[""] ?? []) + general
+                  } else {
+                      // Context and the user's spelling remain visible, then system-ranked guesses.
+                      pool = contextual.filter { folded($0).hasPrefix(prefix) }
+                          + Array(system.prefix(12)) + indexedWords.filter { $0.folded.hasPrefix(prefix) }.map { $0.word } + [partial]
+                  }
+                  var result: [String] = []
+                  var seen = Set<String>()
+                  for candidate in pool {
+                      let item = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+                      guard !item.isEmpty, item.count <= 30, !item.contains(where: { $0.isWhitespace }),
+                            seen.insert(item.lowercased()).inserted else { continue }
+                      let shaped = uppercase ? item.uppercased()
+                          : ((capitalize || partial.first?.isUppercase == true) ? item.prefix(1).uppercased() + String(item.dropFirst()) : item)
+                      result.append(shaped)
+                      if result.count == 3 { break }
+                  }
+                  return result
+              }
+          }
+          MAXORA_FILE_11
           cat > 'Tests/main.swift' <<'MAXORA_FILE_9'
           import Foundation
 
@@ -1076,6 +1653,25 @@ jobs:
           draft.append("123 🙂")
           check(!draft.canTranslate, "Numbers and emoji should not be translated")
           print("All draft state tests passed.")
+
+          check(FrenchPrediction.partialWord(in: "coucou bon") == "bon", "Extract only the latest raw French word")
+          check(FrenchPrediction.partialWord(in: "je te ") == "", "Space starts a next-word prediction")
+          check(FrenchPrediction.suggestions(source: "je te ", partial: "").first == "souhaite", "Contextual prediction")
+          check(FrenchPrediction.suggestions(source: "bon", partial: "bon", system: ["bonsoir"]).contains("bonsoir"), "System completions included")
+          check(FrenchPrediction.suggestions(source: "je te ", partial: "", uppercase: true).first == "SOUHAITE", "Caps lock predictions")
+          check(FrenchPrediction.conservativeTypo("bonjor", guesses: ["bonjour", "bonsoir"]) == "bonjour", "Single insertion")
+          check(FrenchPrediction.conservativeTypo("bonjuor", guesses: ["bonjour"]) == "bonjour", "Adjacent transposition")
+          check(FrenchPrediction.conservativeTypo("parlr", guesses: ["parler", "parle"]) == nil, "Ambiguous typo not auto-corrected")
+          check(FrenchPrediction.conservativeTypo("Maxou", guesses: ["Maxim"]) == nil, "Do not replace capitalized names")
+          var predictedDraft = TranslationDraft()
+          predictedDraft.append("Je te")
+          predictedDraft.accept("Ya tebe")
+          predictedDraft.append(" sou")
+          for _ in "sou" { predictedDraft.eraseRawCharacter() }
+          predictedDraft.append("souhaite ")
+          check(predictedDraft.french == "Je te souhaite ", "Prediction replaces only typed French suffix")
+          check(predictedDraft.visible == "Ya tebe souhaite ", "Prediction preserves previous translation until refresh")
+          print("All local prediction tests passed.")
           MAXORA_FILE_9
           cat > 'project.yml' <<'MAXORA_FILE_10'
           name: TranslateByMaxora
@@ -1085,8 +1681,8 @@ jobs:
           settings:
             base:
               SWIFT_VERSION: "5.0"
-              MARKETING_VERSION: "0.5.0"
-              CURRENT_PROJECT_VERSION: "5"
+              MARKETING_VERSION: "0.6.0"
+              CURRENT_PROJECT_VERSION: "6"
               CODE_SIGNING_ALLOWED: "NO"
               TARGETED_DEVICE_FAMILY: "1"
           targets:
@@ -1143,12 +1739,12 @@ jobs:
                 config: Release
           MAXORA_FILE_10
 
-      - name: Tester la translittération et le brouillon
+      - name: Tester la translittération, le brouillon et les prédictions
         shell: bash
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/maxora"
-          xcrun --sdk macosx swiftc Shared/Transliteration.swift Shared/TranslationDraft.swift Tests/main.swift -o "$RUNNER_TEMP/test-translit"
+          xcrun --sdk macosx swiftc Shared/Transliteration.swift Shared/TranslationDraft.swift Shared/FrenchPrediction.swift Tests/main.swift -o "$RUNNER_TEMP/test-translit"
           "$RUNNER_TEMP/test-translit"
 
       - name: Générer le projet Xcode
