@@ -4,6 +4,10 @@ name: Compiler TranslateByMaxora
 
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/build.yml'
 
 permissions:
   contents: read
@@ -135,6 +139,7 @@ jobs:
 
           @MainActor
           final class KeyboardViewController: UIInputViewController {
+              @MainActor
               private struct Cursor {
                   let id: UUID
                   let before: String?
