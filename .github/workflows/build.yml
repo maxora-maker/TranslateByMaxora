@@ -1,4 +1,4 @@
-# TranslateByMaxora 0.3.0 - clavier Maxora et diagnostic iOS
+# TranslateByMaxora 0.4.0 - accès complet facultatif et traduction locale
 # Ce workflow contient les sources : aucun autre fichier n'est requis.
 name: Compiler TranslateByMaxora
 
@@ -61,7 +61,7 @@ jobs:
                                   .foregroundStyle(.teal)
                               Text("Clavier russe en alphabet latin")
                                   .font(.title2.bold())
-                              Text("Version 0.3 • Clavier Maxora et traduction sur l’appareil")
+                              Text("Version 0.4 • Clavier Maxora et traduction sur l’appareil")
                                   .foregroundStyle(.secondary)
 
                               GroupBox("Test hors ligne") {
@@ -115,7 +115,7 @@ jobs:
                                       Text("2. Ajouter un clavier → TranslateByMaxora.")
                                       Text("3. Ouvre Notes, puis sélectionne le clavier avec le globe.")
                                       Text("4. Commence en mode manuel. Si le test est réussi, active AUTO. Maintiens une voyelle pour choisir un accent et utilise VIB pour les vibrations.")
-                                      Text("Le clavier reste sans accès complet et sans connexion réseau. Cette version teste le moteur de traduction à faible latence et affiche les détails des erreurs.")
+                                      Text("L’accès complet est facultatif. En cas d’erreur dans Notes, ouvre Réglages → Général → Clavier → Claviers → TranslateByMaxora, puis autorise l’accès complet pour tester. Le clavier utilise uniquement la traduction sur l’appareil et n’envoie pas les textes. Tu peux désactiver cette permission à tout moment.")
                                           .font(.footnote)
                                           .foregroundStyle(.secondary)
                                   }
@@ -691,12 +691,12 @@ jobs:
           }
           MAXORA_FILE_3
           cat > 'README.md' <<'MAXORA_FILE_4'
-          # TranslateByMaxora — 0.3.0
+          # TranslateByMaxora — 0.4.0
 
           Prototype iPhone / iOS 26.0+. Français → russe → translittération latine.
           Le moteur Translation d’Apple fonctionne sur l’appareil avec les langues installées.
           Il n’est pas encore confirmé que ce moteur fonctionne dans le processus d’extension clavier.
-          Le clavier 0.3 conserve les restrictions iOS sans accès complet. Il apporte une disposition AZERTY Maxora, des accents par appui prolongé, un effacement continu, des majuscules automatiques simples, des couleurs clair/sombre et un retour haptique réglable (dépendant de la prise en charge par iOS). Il essaie explicitement le moteur Apple à faible latence. En cas d’erreur, il affiche le domaine et le code d’erreur, sans enregistrer la phrase ni envoyer de texte vers un serveur.
+          Le clavier 0.4 permet de choisir l’accès complet dans les réglages iOS, sans l’activer automatiquement. Cette autorisation élargit les capacités de l’extension, notamment l’accès réseau, mais le code de Maxora ne transmet pas les textes et utilise uniquement le moteur Translation d’Apple avec les langues installées sur l’appareil. Aucun client réseau, service distant ni journalisation des phrases n’est ajouté. Le clavier reste utilisable avec l’accès complet désactivé ; le fonctionnement du moteur de traduction dans les deux modes reste à tester sur l’iPhone. Il conserve la disposition AZERTY Maxora, les accents, l’effacement continu, les majuscules, les couleurs clair/sombre et les vibrations réglables. Le moteur à faible latence est sélectionné à partir d’iOS 26.4. En cas d’erreur, le clavier affiche le domaine et le code d’erreur.
 
           ## Compilation
           Sur macOS : xcodegen generate, puis xcodebuild -project TranslateByMaxora.xcodeproj -scheme TranslateByMaxora -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO build.
@@ -708,7 +708,8 @@ jobs:
           3. Ouvrir TranslateByMaxora et exécuter le test interne en mode avion.
           4. Ajouter le clavier depuis Réglages > Général > Clavier > Claviers.
           5. Le sélectionner dans Notes, saisir une courte phrase (au plus 180 caractères) et toucher FR → RU.
-          6. Si cela fonctionne, activer AUTO puis tester une phrase courte. Attendre la traduction avant d’envoyer.
+          6. Si une erreur survient, essayer une seconde fois après avoir activé Autoriser l’accès complet dans Réglages > Général > Clavier > Claviers > TranslateByMaxora. Revenir en mode avion pour vérifier la traduction locale. Noter le domaine et le code en cas d’échec ; ne pas supposer que cette permission résout le problème.
+          6 bis. Si cela fonctionne, activer AUTO puis tester une phrase courte. Attendre la traduction avant d’envoyer.
           7. Tester ensuite dans TikTok. La disponibilité des claviers tiers et du texte contextuel dépend de l’application.
           8. Le bouton ↶ permet une restauration immédiate en contexte inchangé et désactive AUTO.
 
@@ -736,7 +737,7 @@ jobs:
                   let source = Locale.Language(identifier: "fr")
                   let target = Locale.Language(identifier: "ru")
                   let session: TranslationSession
-                  if preferLowLatency {
+                  if #available(iOS 26.4, *), preferLowLatency {
                       session = TranslationSession(installedSource: source, target: target, preferredStrategy: .lowLatency)
                   } else {
                       session = TranslationSession(installedSource: source, target: target)
@@ -806,8 +807,8 @@ jobs:
           settings:
             base:
               SWIFT_VERSION: "5.0"
-              MARKETING_VERSION: "0.3.0"
-              CURRENT_PROJECT_VERSION: "3"
+              MARKETING_VERSION: "0.4.0"
+              CURRENT_PROJECT_VERSION: "4"
               CODE_SIGNING_ALLOWED: "NO"
               TARGETED_DEVICE_FAMILY: "1"
           targets:
@@ -852,7 +853,7 @@ jobs:
                       IsASCIICapable: true
                       PrefersRightToLeft: false
                       PrimaryLanguage: fr-FR
-                      RequestsOpenAccess: false
+                      RequestsOpenAccess: true
           schemes:
             TranslateByMaxora:
               build:
