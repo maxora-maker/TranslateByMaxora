@@ -1,4 +1,4 @@
-# TranslateByMaxora 0.2.0 - diagnostic clavier iOS
+# TranslateByMaxora 0.3.0 - clavier Maxora et diagnostic iOS
 # Ce workflow contient les sources : aucun autre fichier n'est requis.
 name: Compiler TranslateByMaxora
 
@@ -61,7 +61,7 @@ jobs:
                                   .foregroundStyle(.teal)
                               Text("Clavier russe en alphabet latin")
                                   .font(.title2.bold())
-                              Text("Version 0.2 • Traduction Apple sur l’appareil")
+                              Text("Version 0.3 • Clavier Maxora et traduction sur l’appareil")
                                   .foregroundStyle(.secondary)
 
                               GroupBox("Test hors ligne") {
@@ -114,7 +114,7 @@ jobs:
                                       Text("1. Réglages → Général → Clavier → Claviers.")
                                       Text("2. Ajouter un clavier → TranslateByMaxora.")
                                       Text("3. Ouvre Notes, puis sélectionne le clavier avec le globe.")
-                                      Text("4. Commence en mode manuel. Si le test est réussi, active AUTO.")
+                                      Text("4. Commence en mode manuel. Si le test est réussi, active AUTO. Maintiens une voyelle pour choisir un accent et utilise VIB pour les vibrations.")
                                       Text("Le clavier reste sans accès complet et sans connexion réseau. Cette version teste le moteur de traduction à faible latence et affiche les détails des erreurs.")
                                           .font(.footnote)
                                           .foregroundStyle(.secondary)
@@ -136,6 +136,11 @@ jobs:
           MAXORA_FILE_1
           cat > 'Keyboard/KeyboardViewController.swift' <<'MAXORA_FILE_3'
           import UIKit
+
+          @MainActor
+          private final class MaxoraInputView: UIInputView, UIInputViewAudioFeedback {
+              var enableInputClicksWhenVisible: Bool { true }
+          }
 
           @MainActor
           final class KeyboardViewController: UIInputViewController {
@@ -167,9 +172,33 @@ jobs:
                   let cursor: Cursor
               }
 
+              private enum KeyKind: Equatable { case text, control, accent }
+
+              private static let keyBackground = UIColor { traits in
+                  traits.userInterfaceStyle == .dark
+                      ? UIColor(red: 0.19, green: 0.24, blue: 0.30, alpha: 1)
+                      : UIColor(red: 0.99, green: 1.00, blue: 1.00, alpha: 1)
+              }
+              private static let controlBackground = UIColor { traits in
+                  traits.userInterfaceStyle == .dark
+                      ? UIColor(red: 0.22, green: 0.31, blue: 0.34, alpha: 1)
+                      : UIColor(red: 0.83, green: 0.90, blue: 0.90, alpha: 1)
+              }
+              private static let boardBackground = UIColor { traits in
+                  traits.userInterfaceStyle == .dark
+                      ? UIColor(red: 0.09, green: 0.13, blue: 0.18, alpha: 1)
+                      : UIColor(red: 0.92, green: 0.95, blue: 0.95, alpha: 1)
+              }
+              private static let accentColor = UIColor(red: 0.02, green: 0.43, blue: 0.46, alpha: 1)
+
               private var auto = false
               private var caps = false
               private var alternate = false
+              private var accentOptions: [String] = []
+              private var hapticsEnabled = true
+              private var feedback: UIImpactFeedbackGenerator?
+              private var repeatDelete: Task<Void, Never>?
+              private var vibrationKey: UIButton?
               private var buffer = ""
               private var savedCursor: Cursor?
               private var undo: Undo?
@@ -182,10 +211,17 @@ jobs:
               private var translateKey: UIButton?
               private var undoKey: UIButton?
 
+              override func loadView() {
+                  view = MaxoraInputView(frame: .zero, inputViewStyle: .keyboard)
+              }
+
               override func viewDidLoad() {
                   super.viewDidLoad()
-                  view.backgroundColor = .systemGroupedBackground
-                  let height = view.heightAnchor.constraint(equalToConstant: 294)
+                  view.backgroundColor = Self.boardBackground
+                  hapticsEnabled = UserDefaults.standard.object(forKey: "maxora.haptics") as? Bool ?? true
+                  feedback = UIImpactFeedbackGenerator(style: .light, view: view)
+                  feedback?.prepare()
+                  let height = view.heightAnchor.constraint(equalToConstant: 316)
                   height.priority = UILayoutPriority(999)
                   height.isActive = true
                   container.axis = .vertical
@@ -205,11 +241,15 @@ jobs:
                   status.lineBreakMode = .byTruncatingTail
                   status.text = "Mode manuel · saisis une phrase, puis RU"
                   status.heightAnchor.constraint(equalToConstant: 43).isActive = true
+                  caps = naturalCaps()
                   buildKeys()
               }
 
               override func viewWillDisappear(_ animated: Bool) {
                   super.viewWillDisappear(animated)
+                  repeatDelete?.cancel()
+                  repeatDelete = nil
+                  accentOptions = []
                   cancelPending()
                   buffer = ""
                   savedCursor = nil
@@ -237,22 +277,47 @@ jobs:
                   updateButtons()
               }
 
-              private func button(_ title: String, tint: Bool = false,
+              // Public UIKit feedback only. A keyboard extension may suppress it at runtime.
+              private func tapFeedback() {
+                  UIDevice.current.playInputClick()
+                  if hapticsEnabled {
+                      feedback?.impactOccurred(intensity: 0.35)
+                      feedback?.prepare()
+                  }
+              }
+
+              private func naturalCaps() -> Bool {
+                  let proxy = textDocumentProxy
+                  if !proxy.hasText { return true }
+                  guard let before = proxy.documentContextBeforeInput else { return false }
+                  let trimmed = before.trimmingCharacters(in: .whitespacesAndNewlines)
+                  if trimmed.isEmpty || before.hasSuffix("\n") { return true }
+                  guard let last = trimmed.last, let tail = before.last else { return false }
+                  return tail.isWhitespace && ".!?".contains(last)
+              }
+
+              private func button(_ title: String, kind: KeyKind = .control,
                                   _ onPress: @escaping () -> Void) -> UIButton {
                   let b = UIButton(type: .system)
                   var config = UIButton.Configuration.filled()
                   config.title = title
-                  config.baseBackgroundColor = tint ? .systemTeal : .secondarySystemGroupedBackground
-                  config.baseForegroundColor = tint ? .white : .label
-                  config.cornerStyle = .medium
-                  config.contentInsets = NSDirectionalEdgeInsets(top: 2, leading: 0, bottom: 2, trailing: 0)
+                  config.baseBackgroundColor = kind == .accent ? Self.accentColor :
+                      (kind == .text ? Self.keyBackground : Self.controlBackground)
+                  config.baseForegroundColor = kind == .accent ? .white : .label
+                  config.cornerStyle = .fixed
+                  config.background.cornerRadius = 9
+                  config.contentInsets = NSDirectionalEdgeInsets(top: 2, leading: 1, bottom: 2, trailing: 1)
                   config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
                       var attributes = incoming
-                      attributes.font = .systemFont(ofSize: title.count > 2 ? 12 : 17, weight: .semibold)
+                      attributes.font = .systemFont(ofSize: kind == .text ? 22 : (title.count > 2 ? 12 : 17),
+                                                    weight: kind == .text ? .regular : .semibold)
                       return attributes
                   }
                   b.configuration = config
-                  b.addAction(UIAction { _ in onPress() }, for: .touchUpInside)
+                  b.addAction(UIAction { [weak self] _ in
+                      self?.tapFeedback()
+                      onPress()
+                  }, for: .touchUpInside)
                   return b
               }
 
@@ -264,6 +329,78 @@ jobs:
                   return s
               }
 
+              private func variants(_ text: String) -> [String] {
+                  let accents: [String: [String]] = [
+                      "a": ["à", "â", "ä", "æ"], "e": ["é", "è", "ê", "ë"],
+                      "i": ["î", "ï"], "o": ["ô", "ö", "œ"],
+                      "u": ["ù", "û", "ü"], "y": ["ÿ"], "c": ["ç"]
+                  ]
+                  let lower = text.lowercased()
+                  guard let options = accents[lower] else { return [] }
+                  return text != lower ? options.map { $0.uppercased() } : options
+              }
+
+              private func letter(_ value: String) -> UIButton {
+                  let b = button(value, kind: .text) { [weak self] in self?.type(value) }
+                  b.accessibilityIdentifier = value
+                  if !variants(value).isEmpty {
+                      b.accessibilityHint = "Maintiens la touche pour afficher les accents."
+                      let gesture = UILongPressGestureRecognizer(target: self, action: #selector(accentHeld(_:)))
+                      gesture.minimumPressDuration = 0.38
+                      gesture.cancelsTouchesInView = true
+                      b.addGestureRecognizer(gesture)
+                  }
+                  return b
+              }
+
+              @objc private func accentHeld(_ sender: UILongPressGestureRecognizer) {
+                  guard sender.state == .began,
+                        let value = sender.view?.accessibilityIdentifier else { return }
+                  let choices = variants(value)
+                  guard !choices.isEmpty else { return }
+                  cancelPending()
+                  tapFeedback()
+                  accentOptions = [value] + choices
+                  status.text = "Choisis une lettre accentuée"
+                  buildKeys()
+              }
+
+              @objc private func deleteHeld(_ sender: UILongPressGestureRecognizer) {
+                  switch sender.state {
+                  case .began:
+                      repeatDelete?.cancel()
+                      let id = textDocumentProxy.documentIdentifier
+                      tapFeedback()
+                      erase()
+                      repeatDelete = Task { @MainActor [weak self] in
+                          while !Task.isCancelled {
+                              do { try await Task.sleep(nanoseconds: 120_000_000) } catch { return }
+                              guard let self, self.view.window != nil,
+                                    self.textDocumentProxy.documentIdentifier == id,
+                                    self.textDocumentProxy.hasText else { return }
+                              self.tapFeedback()
+                              self.erase()
+                          }
+                      }
+                  case .ended, .cancelled, .failed:
+                      repeatDelete?.cancel()
+                      repeatDelete = nil
+                  default:
+                      break
+                  }
+              }
+
+              private func deleteButton() -> UIButton {
+                  let b = button("⌫") { [weak self] in self?.erase() }
+                  b.accessibilityLabel = "Effacer"
+                  b.accessibilityHint = "Maintiens pour effacer en continu."
+                  let press = UILongPressGestureRecognizer(target: self, action: #selector(deleteHeld(_:)))
+                  press.minimumPressDuration = 0.38
+                  press.cancelsTouchesInView = true
+                  b.addGestureRecognizer(press)
+                  return b
+              }
+
               private func buildKeys() {
                   for old in container.arrangedSubviews {
                       container.removeArrangedSubview(old)
@@ -271,31 +408,83 @@ jobs:
                   }
                   container.addArrangedSubview(status)
 
-                  let mode = button(auto ? "AUTO ✓" : "AUTO", tint: auto) { [weak self] in
-                      self?.toggleAuto()
+                  let top: UIStackView
+                  if !accentOptions.isEmpty {
+                      var choices: [UIButton] = accentOptions.map { value in
+                          button(value, kind: .text) { [weak self] in
+                              guard let self else { return }
+                              self.accentOptions = []
+                              self.type(value)
+                              self.buildKeys()
+                          }
+                      }
+                      choices.append(button("✕") { [weak self] in
+                          guard let self else { return }
+                          self.accentOptions = []
+                          self.status.text = self.auto ? "Auto · 2 secondes après la frappe" : "Mode manuel · touche FR → RU"
+                          self.buildKeys()
+                          if self.auto { self.requestTranslation(delay: true) }
+                      })
+                      autoKey = nil
+                      translateKey = nil
+                      undoKey = nil
+                      vibrationKey = nil
+                      top = row(choices)
+                  } else {
+                      let mode = button(auto ? "AUTO ✓" : "AUTO", kind: auto ? .accent : .control) { [weak self] in
+                          self?.toggleAuto()
+                      }
+                      autoKey = mode
+                      let translate = button("FR → RU", kind: .accent) { [weak self] in
+                          self?.requestTranslation(delay: false)
+                      }
+                      translateKey = translate
+                      let restore = button("↶") { [weak self] in self?.restoreOriginal() }
+                      restore.accessibilityLabel = "Restaurer le texte français"
+                      undoKey = restore
+                      let vibration = button(hapticsEnabled ? "VIB ✓" : "VIB off",
+                                             kind: hapticsEnabled ? .accent : .control) { [weak self] in
+                          guard let self else { return }
+                          self.hapticsEnabled.toggle()
+                          UserDefaults.standard.set(self.hapticsEnabled, forKey: "maxora.haptics")
+                          if self.hapticsEnabled {
+                              self.feedback?.impactOccurred(intensity: 0.35)
+                              self.feedback?.prepare()
+                          }
+                          self.updateButtons()
+                      }
+                      vibration.accessibilityLabel = hapticsEnabled ? "Désactiver les vibrations" : "Activer les vibrations"
+                      vibrationKey = vibration
+                      top = row([mode, translate, restore, vibration])
                   }
-                  autoKey = mode
-                  let translate = button("FR → RU", tint: true) { [weak self] in
-                      self?.requestTranslation(delay: false)
-                  }
-                  translateKey = translate
-                  let restore = button("↶", tint: false) { [weak self] in self?.restoreOriginal() }
-                  restore.accessibilityLabel = "Restaurer le texte français"
-                  undoKey = restore
-                  let top = row([mode, translate, restore])
                   container.addArrangedSubview(top)
-                  top.heightAnchor.constraint(equalToConstant: 34).isActive = true
+                  top.heightAnchor.constraint(equalToConstant: 35).isActive = true
 
                   let lines = alternate
-                      ? ["1234567890", "éèêëàâîïôù", "çœü-!?.,'"]
-                      : ["azertyuiop", "qsdfghjklm", "wxcvbn!?."]
+                      ? ["1234567890", "@#€%&*()-+", "!?.,:;/'"]
+                      : ["azertyuiop", "qsdfghjklm", "wxcvbn,."]
                   var previousRow: UIStackView?
-                  for line in lines {
-                      let keys = line.map { character -> UIButton in
-                          let value = caps ? String(character).uppercased() : String(character)
-                          return button(value) { [weak self] in
-                              self?.type(value)
+                  for (index, line) in lines.enumerated() {
+                      var keys = line.map { character -> UIButton in
+                          let value = caps && !alternate ? String(character).uppercased() : String(character)
+                          return letter(value)
+                      }
+                      if index == 2 {
+                          let shift = button(alternate ? "ABC" : (caps ? "⇧ ✓" : "⇧"),
+                                             kind: caps && !alternate ? .accent : .control) { [weak self] in
+                              guard let self else { return }
+                              if self.alternate {
+                                  self.alternate = false
+                                  self.caps = self.naturalCaps()
+                              } else {
+                                  self.caps.toggle()
+                              }
+                              self.accentOptions = []
+                              self.buildKeys()
                           }
+                          shift.accessibilityLabel = alternate ? "Lettres" : "Majuscule"
+                          keys.insert(shift, at: 0)
+                          keys.append(deleteButton())
                       }
                       let keyRow = row(keys)
                       container.addArrangedSubview(keyRow)
@@ -307,31 +496,27 @@ jobs:
 
                   let globe = button("🌐") { [weak self] in self?.advanceToNextInputMode() }
                   globe.accessibilityLabel = "Changer de clavier"
-                  let shift = button(caps ? "⇧ ✓" : "⇧") { [weak self] in
-                      guard let self else { return }
-                      self.caps.toggle()
-                      self.buildKeys()
-                  }
                   let symbols = button(alternate ? "ABC" : "123") { [weak self] in
                       guard let self else { return }
                       self.alternate.toggle()
+                      self.accentOptions = []
+                      if !self.alternate { self.caps = self.naturalCaps() }
                       self.buildKeys()
                   }
-                  let space = button("espace") { [weak self] in self?.type(" ") }
-                  let delete = button("⌫") { [weak self] in self?.erase() }
-                  delete.accessibilityLabel = "Effacer"
+                  let space = button("espace", kind: .text) { [weak self] in self?.type(" ") }
+                  let apostrophe = button("’", kind: .text) { [weak self] in self?.type("'") }
                   let enter = button("↵") { [weak self] in self?.newLine() }
                   enter.accessibilityLabel = "Retour"
-                  let bottom = UIStackView(arrangedSubviews: [globe, shift, symbols, space, delete, enter])
+                  let bottom = UIStackView(arrangedSubviews: [globe, symbols, space, apostrophe, enter])
                   bottom.axis = .horizontal
                   bottom.spacing = 4
                   bottom.distribution = .fill
-                  space.widthAnchor.constraint(equalTo: bottom.widthAnchor, multiplier: 0.30).isActive = true
-                  for key in [shift, symbols, delete, enter] {
+                  space.widthAnchor.constraint(equalTo: bottom.widthAnchor, multiplier: 0.41).isActive = true
+                  for key in [symbols, apostrophe, enter] {
                       key.widthAnchor.constraint(equalTo: globe.widthAnchor).isActive = true
                   }
                   container.addArrangedSubview(bottom)
-                  bottom.heightAnchor.constraint(equalToConstant: 43).isActive = true
+                  bottom.heightAnchor.constraint(equalToConstant: 46).isActive = true
                   updateButtons()
               }
 
@@ -340,8 +525,14 @@ jobs:
                   undoKey?.isEnabled = undo != nil && !busy
                   if let b = autoKey {
                       b.configuration?.title = auto ? "AUTO ✓" : "AUTO"
-                      b.configuration?.baseBackgroundColor = auto ? .systemTeal : .secondarySystemGroupedBackground
+                      b.configuration?.baseBackgroundColor = auto ? Self.accentColor : Self.controlBackground
                       b.configuration?.baseForegroundColor = auto ? .white : .label
+                  }
+                  if let b = vibrationKey {
+                      b.configuration?.title = hapticsEnabled ? "VIB ✓" : "VIB off"
+                      b.configuration?.baseBackgroundColor = hapticsEnabled ? Self.accentColor : Self.controlBackground
+                      b.configuration?.baseForegroundColor = hapticsEnabled ? .white : .label
+                      b.accessibilityLabel = hapticsEnabled ? "Désactiver les vibrations" : "Activer les vibrations"
                   }
               }
 
@@ -364,8 +555,9 @@ jobs:
                   // Capped to prevent touching text whose beginning might be inaccessible.
                   if buffer.count > 180 { buffer = "" }
                   savedCursor = Cursor(proxy)
-                  if caps {
-                      caps = false
+                  let nextCaps = naturalCaps()
+                  if !alternate && caps != nextCaps {
+                      caps = nextCaps
                       buildKeys()
                   }
                   status.text = auto ? "Auto · 2 secondes après la frappe" : "Mode manuel · touche FR → RU"
@@ -399,6 +591,10 @@ jobs:
                   savedCursor = nil
                   undo = nil
                   textDocumentProxy.insertText("\n")
+                  if !alternate && !caps {
+                      caps = true
+                      buildKeys()
+                  }
                   updateButtons()
               }
 
@@ -495,12 +691,12 @@ jobs:
           }
           MAXORA_FILE_3
           cat > 'README.md' <<'MAXORA_FILE_4'
-          # TranslateByMaxora — 0.2.0
+          # TranslateByMaxora — 0.3.0
 
           Prototype iPhone / iOS 26.0+. Français → russe → translittération latine.
           Le moteur Translation d’Apple fonctionne sur l’appareil avec les langues installées.
           Il n’est pas encore confirmé que ce moteur fonctionne dans le processus d’extension clavier.
-          Le clavier 0.2 conserve les restrictions iOS sans accès complet. Il essaie explicitement le moteur Apple à faible latence. En cas d’erreur, il affiche le domaine et le code d’erreur, sans enregistrer la phrase ni envoyer de texte vers un serveur.
+          Le clavier 0.3 conserve les restrictions iOS sans accès complet. Il apporte une disposition AZERTY Maxora, des accents par appui prolongé, un effacement continu, des majuscules automatiques simples, des couleurs clair/sombre et un retour haptique réglable (dépendant de la prise en charge par iOS). Il essaie explicitement le moteur Apple à faible latence. En cas d’erreur, il affiche le domaine et le code d’erreur, sans enregistrer la phrase ni envoyer de texte vers un serveur.
 
           ## Compilation
           Sur macOS : xcodegen generate, puis xcodebuild -project TranslateByMaxora.xcodeproj -scheme TranslateByMaxora -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO build.
@@ -516,7 +712,7 @@ jobs:
           7. Tester ensuite dans TikTok. La disponibilité des claviers tiers et du texte contextuel dépend de l’application.
           8. Le bouton ↶ permet une restauration immédiate en contexte inchangé et désactive AUTO.
 
-          Limites : clavier simple, pas de dictée, d’autocorrection, de prédiction, ni de répétition lors d’un appui long.
+          Limites : clavier simple, pas de dictée, d’autocorrection, ni de prédiction. Le retour haptique et les clics système doivent être vérifiés sur l’iPhone dans l’extension.
           La translittération est une convention latine lisible, non une prononciation phonétique française.
           Le délai de deux secondes est un déclencheur et non une garantie de durée totale.
           Une mauvaise traduction reste possible. L’envoi n’est jamais automatique.
@@ -610,8 +806,8 @@ jobs:
           settings:
             base:
               SWIFT_VERSION: "5.0"
-              MARKETING_VERSION: "0.2.0"
-              CURRENT_PROJECT_VERSION: "2"
+              MARKETING_VERSION: "0.3.0"
+              CURRENT_PROJECT_VERSION: "3"
               CODE_SIGNING_ALLOWED: "NO"
               TARGETED_DEVICE_FAMILY: "1"
           targets:
